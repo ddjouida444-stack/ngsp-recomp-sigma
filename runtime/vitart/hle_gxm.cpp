@@ -3665,6 +3665,8 @@ VT_HLE(sceGxmSetPrecomputedFragmentState) {
             c->fprog = rd32(st);
             const uint32_t mem = rd32(st + 4);
             if (mem) {
+                for (int i = 0; i < 16; i++)
+                    if (uint32_t u = rd32(mem + 4 * i)) c->fub[i] = u;
                 if (rd32(mem + 68)) c->funiform = rd32(mem + 68);
                 else if (rd32(mem)) c->funiform = rd32(mem);
                 const uint32_t tex = rd32(mem + 64);
