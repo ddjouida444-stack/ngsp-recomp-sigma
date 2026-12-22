@@ -1,16 +1,16 @@
 package com.luisxl.sfxt;
 
-import java.io.File;
-
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
-import android.graphics.LinearGradient;
+import android.graphics.Color;
 import android.graphics.Paint;
-import android.graphics.Path;
+import android.graphics.RadialGradient;
 import android.graphics.RectF;
 import android.graphics.Shader;
+import android.graphics.Typeface;
 import android.os.Build;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
@@ -18,1305 +18,1322 @@ import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
 
+import java.io.InputStream;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
-// Os controles na tela por cima do jogo. Toque que não pega em nenhum controle vira o dedo no painel frontal do
-// Vita (os menus do jogo andam por toque). O botão ≡ no alto abre o menu dos controles.
+/**
+ * Custom Ninja Gaiden Sigma Plus touch controls overlay.
+ * Features:
+ * - High-DPI transparent PNG assets loaded from assets/ngpad/
+ * - Linked PPSSPP-style D-Pad and Combat clusters (shared move, scale, and inner spacing)
+ * - Per-button colored radial glow on touch + subtle press scale feedback
+ * - PS Vita-like multi-touch responsiveness with smooth D-Pad & combat slide/roll (including diagonals)
+ * - Invisible right-half camera analog stick (empty area on right half drives rx/ry)
+ * - Top gear button opens customization & game menu (scale, opacity, spacing, camera sens, edit mode, etc.)
+ * - Full compatibility with existing GameActivity.java
+ */
 final class ControlesView extends View {
-    // bits do SceCtrlData (host_input.cpp do vitart)
-    static final int SELECT = 0x1, L3 = 0x2, R3 = 0x4, START = 0x8, CIMA = 0x10, DIREITA = 0x20, BAIXO = 0x40,
-            ESQUERDA = 0x80, L2 = 0x100, R2 = 0x200, L1 = 0x400, R1 = 0x800, TRIANGULO = 0x1000, CIRCULO = 0x2000,
-            CRUZ = 0x4000, QUADRADO = 0x8000;
+    // SceCtrlData button bits (host_input.cpp in vitart)
+    static final int SELECT = 0x1, L3 = 0x2, R3 = 0x4, START = 0x8,
+            CIMA = 0x10, DIREITA = 0x20, BAIXO = 0x40, ESQUERDA = 0x80,
+            L2 = 0x100, R2 = 0x200, L1 = 0x400, R1 = 0x800,
+            TRIANGULO = 0x1000, CIRCULO = 0x2000, CRUZ = 0x4000, QUADRADO = 0x8000;
 
     interface Saida {
         void controles(int botoes, int lx, int ly, int rx, int ry);
         void toque(boolean dedo, float nx, float ny);
-        void sair();             // fecha o jogo
-        void voltarAoLancador(); // fecha o jogo e abre o lançador
+        void sair();
+        void voltarAoLancador();
     }
 
-    private enum Tipo { BOTAO, MINI, DIRECIONAL, ANALOGICO, MENU }
+    private static final String PREFS = "ngpad_prefs";
+    private static final String ASSET_DIR = "ngpad/";
 
-    // um controle: centro guardado como distância (dp) de uma âncora (0 esquerda/topo, 1 centro, 2 direita/base)
-    private final class Controle {
+    // Control node types
+    private enum Tipo { BTN, DPAD_CLUSTER, FACE_CLUSTER, STICK, GEAR }
+
+    private static final class Nodo {
         final String id;
         final Tipo tipo;
-        final int bits, icone, cor;
-        final String selo, rotulo; // selo: botão do PlayStation no canto; rotulo: legenda do analógico ou nome do mini
-        final boolean esquerdo;
-        final int ax, ay;
-        final float dx0, dy0, tam0; // padrão (tam = raio)
-        float tam;                   // o raio no layout atual (os layouts prontos mudam; tam0 no Padrão)
-        float dx, dy;
-        // estado
-        int dedo = -1;
-        boolean apertado;
-        int braco; // direcional: braços apertados em bits (1 cima, 2 direita, 4 baixo, 8 esquerda)
-        float kx, ky;   // analógico: deslocamento do topo, -1..1
-        long ultimoToque;
-        Bitmap solto, preso, base;
-        Bitmap[] bracos;
-        // visual Neon: camadas prontas e o estado das animações
-        Bitmap nSolto, nPreso, nAro, nTopo, nTopoPreso;
-        final java.util.HashMap<Integer, Bitmap> nCruz = new java.util.HashMap<>();
-        float afundar, giro;      // 0 solto .. 1 no fundo; giro do aro do analógico (graus)
-        long ondaT = -1, soltouT = -1;
-        float fx = Float.NaN, fy;  // direcional flutuante: centro onde o dedo encostou
+        final int bits;          // for single BTN
+        final int glowColor;     // ARGB base glow color (alpha ignored)
+        final int ax, ay;        // anchor: 0=left/top, 1=center, 2=right/bottom
+        final float dx0, dy0;    // default offset in dp from anchor
+        final float w0, h0;      // default half-width / half-height in dp (for BTN/GEAR) or radius in dp (for clusters/stick)
+        final String assetKey;   // PNG base name (without .png)
 
-        Controle(String id, Tipo tipo, int bits, int icone, int cor, String selo, String rotulo, boolean esquerdo, int ax,
-                 int ay, float dx, float dy, float tam) {
-            this.id = id; this.tipo = tipo; this.bits = bits; this.icone = icone; this.cor = cor; this.selo = selo;
-            this.rotulo = rotulo; this.esquerdo = esquerdo; this.ax = ax; this.ay = ay;
-            this.dx0 = this.dx = dx; this.dy0 = this.dy = dy; this.tam0 = this.tam = tam;
-        }
+        float dx, dy;            // current offset in dp from anchor
+        boolean pressed;
+        int dpadMask;            // bits: 1=UP, 2=RIGHT, 4=DOWN, 8=LEFT
+        int faceMask;            // bits: 1=TRI, 2=CIR, 4=CROSS, 8=SQ
+        float kx, ky;            // stick offset -1..1
+        long lastTapMs;
 
-        float escala() { return tipo == Tipo.MENU ? 1f : tamanho; }
-        float raio() { return tam * dp * escala(); }
-
-        float cx() { return !Float.isNaN(fx) ? fx : cx0(); }
-        float cy() { return !Float.isNaN(fx) ? fy : cy0(); }
-        float cx0() { return ax == 0 ? dx * dp : ax == 1 ? getWidth() / 2f + dx * dp : getWidth() - dx * dp; }
-        float cy0() { return ay == 0 ? dy * dp : getHeight() - dy * dp; }
-
-        // área de toque um pouco maior que o desenho (dedo é grosso)
-        boolean dentro(float x, float y) {
-            float cx = cx0(), cy = cy0();
-            float r = raio() * (tipo == Tipo.ANALOGICO ? 1.2f : tipo == Tipo.BOTAO ? 1.15f : tipo == Tipo.MINI ? 1.4f : 1.1f);
-            return (x - cx) * (x - cx) + (y - cy) * (y - cy) <= r * r;
-        }
-
-        // texto do botão de sistema no Neon
-        String textoNeon() {
-            if (tipo == Tipo.MENU) return "\u2261";
-            if (rotulo != null && (id.equals("ok") || id.equals("voltar"))) return rotulo;
-            if (bits == START) return "START";
-            if (bits == SELECT) return "SELECT";
-            return rotulo;
-        }
-
-        boolean golpe() { return tipo == Tipo.BOTAO && icone == 0 && rotulo != null && !id.equals("ok") && !id.equals("voltar"); }
-
-        void desenhar() {
-            reciclar();
-            if (visual == HUD) { // HUD: o desenho de DesenhoHud nas mesmas camadas do Neon
-                final float r = raio();
-                switch (tipo) {
-                    case BOTAO:
-                    case MENU:
-                        if (golpe()) {
-                            nSolto = DesenhoNeon.imagem(r * 1.75f, (c, x, y) -> DesenhoHud.botao(c, x, y, r, rotulo, false));
-                            nPreso = DesenhoNeon.imagem(r * 1.75f, (c, x, y) -> DesenhoHud.botao(c, x, y, r, rotulo, true));
-                        } else {
-                            final String t = textoNeon();
-                            final float meia = r * (t.length() > 2 ? 2.25f : 1.75f);
-                            nSolto = DesenhoNeon.imagem(meia, (c, x, y) -> DesenhoHud.utilitario(c, x, y, r, t, false));
-                            nPreso = DesenhoNeon.imagem(meia, (c, x, y) -> DesenhoHud.utilitario(c, x, y, r, t, true));
-                        }
-                        return;
-                    case DIRECIONAL:
-                        nSolto = DesenhoNeon.imagem(r * 1.35f, (c, x, y) -> DesenhoHud.base(c, x, y, r, false));
-                        nPreso = DesenhoNeon.imagem(r * 1.35f, (c, x, y) -> DesenhoHud.base(c, x, y, r, true));
-                        nAro = DesenhoNeon.imagem(r * 0.7f, (c, x, y) -> DesenhoHud.aro(c, x, y, r));
-                        final float rt = r * 0.42f;
-                        nTopo = DesenhoNeon.imagem(rt * 1.7f, (c, x, y) -> DesenhoHud.topo(c, x, y, rt, false));
-                        nTopoPreso = DesenhoNeon.imagem(rt * 1.7f, (c, x, y) -> DesenhoHud.topo(c, x, y, rt, true));
-                        return;
-                    default:
-                        break; // analógico (não há no layout de luta): cai no desenho de sempre
-                }
-            }
-            if (visual == NEON) {
-                final float r = raio();
-                switch (tipo) {
-                    case BOTAO:
-                    case MENU:
-                        if (golpe()) {
-                            nSolto = DesenhoNeon.imagem(r * 1.7f, (c, x, y) -> DesenhoNeon.botao(c, x, y, r, rotulo, 0, 0, -1, 1));
-                            nPreso = DesenhoNeon.imagem(r * 1.7f, (c, x, y) -> DesenhoNeon.botao(c, x, y, r, rotulo, 1, 1, -1, 1));
-                        } else {
-                            final String t = textoNeon();
-                            nSolto = DesenhoNeon.imagem(r * 1.6f, (c, x, y) -> DesenhoNeon.utilitario(c, x, y, r, t, false, 1));
-                            nPreso = DesenhoNeon.imagem(r * 1.6f, (c, x, y) -> DesenhoNeon.utilitario(c, x, y, r, t, true, 1));
-                        }
-                        return;
-                    case DIRECIONAL:
-                        nSolto = DesenhoNeon.imagem(r * 1.45f, (c, x, y) -> DesenhoNeon.baseAnalogico(c, x, y, r, 0, 1));
-                        nPreso = DesenhoNeon.imagem(r * 1.45f, (c, x, y) -> DesenhoNeon.baseAnalogico(c, x, y, r, 1, 1));
-                        nAro = DesenhoNeon.imagem(r * 1.05f, (c, x, y) -> DesenhoNeon.aro(c, x, y, r, 0, 1));
-                        final float rt = r * 0.42f;
-                        nTopo = DesenhoNeon.imagem(rt * 1.6f, (c, x, y) -> DesenhoNeon.topoAnalogico(c, x, y, rt, false, 1));
-                        nTopoPreso = DesenhoNeon.imagem(rt * 1.6f, (c, x, y) -> DesenhoNeon.topoAnalogico(c, x, y, rt, true, 1));
-                        return;
-                    default:
-                        break; // analógico (não há no layout de luta): cai no desenho de sempre
-                }
-            }
-            switch (tipo) {
-                case BOTAO:
-                    if (icone == 0 && rotulo != null) { // botão de golpe (LP, MP...): bolha com o nome
-                        solto = DesenhoLuta.botao(raio(), rotulo, false);
-                        preso = DesenhoLuta.botao(raio(), rotulo, true);
-                        break;
-                    }
-                    solto = visual == 2 ? DesenhoMinimal.acao(raio(), icone, cor, selo, false) : visual == 1 ? DesenhoAero.acao(raio(), icone, cor, selo, false) : DesenhoAero.acao(raio(), icone, cor, selo, false);
-                    preso = visual == 2 ? DesenhoMinimal.acao(raio(), icone, cor, selo, true) : visual == 1 ? DesenhoAero.acao(raio(), icone, cor, selo, true) : DesenhoAero.acao(raio(), icone, cor, selo, true);
-                    break;
-                case MINI:
-                    solto = visual == 2 ? DesenhoMinimal.mini(raio(), rotulo, false) : visual == 1 ? DesenhoAero.mini(raio(), rotulo, false) : DesenhoAero.mini(raio(), rotulo, false);
-                    preso = visual == 2 ? DesenhoMinimal.mini(raio(), rotulo, true) : visual == 1 ? DesenhoAero.mini(raio(), rotulo, true) : DesenhoAero.mini(raio(), rotulo, true);
-                    break;
-                case DIRECIONAL: // octógono de oito setores (jogo de luta: as diagonais contam)
-                    base = DesenhoLuta.direcional(raio(), -1);
-                    bracos = new Bitmap[8];
-                    for (int i = 0; i < 8; i++) bracos[i] = DesenhoLuta.direcional(raio(), i);
-                    break;
-                case ANALOGICO:
-                    base = visual == 2 ? DesenhoMinimal.baseAnalogico(raio(), rotulo) : visual == 1 ? DesenhoAero.baseAnalogico(raio(), rotulo) : DesenhoAero.baseAnalogico(raio(), rotulo);
-                    solto = visual == 2 ? DesenhoMinimal.topoAnalogico(raio() * 0.5f, false) : visual == 1 ? DesenhoAero.topoAnalogico(raio() * 0.5f, false) : DesenhoAero.topoAnalogico(raio() * 0.5f, false);
-                    preso = visual == 2 ? DesenhoMinimal.topoAnalogico(raio() * 0.5f, true) : visual == 1 ? DesenhoAero.topoAnalogico(raio() * 0.5f, true) : DesenhoAero.topoAnalogico(raio() * 0.5f, true);
-                    break;
-                case MENU:
-                    solto = visual == 2 ? DesenhoMinimal.menu(raio(), false) : visual == 1 ? DesenhoAero.menu(raio(), false) : DesenhoAero.menu(raio(), false);
-                    preso = visual == 2 ? DesenhoMinimal.menu(raio(), true) : visual == 1 ? DesenhoAero.menu(raio(), true) : DesenhoAero.menu(raio(), true);
-                    break;
-            }
-        }
-
-        void reciclar() {
-            for (Bitmap b : new Bitmap[]{solto, preso, base, nSolto, nPreso, nAro, nTopo, nTopoPreso}) if (b != null) b.recycle();
-            if (bracos != null) for (Bitmap b : bracos) b.recycle();
-            for (Bitmap b : nCruz.values()) b.recycle();
-            nCruz.clear();
-            solto = preso = base = nSolto = nPreso = nAro = nTopo = nTopoPreso = null;
-            bracos = null;
-        }
-
-        // cruz no Neon: uma imagem por combinação de braços, feita na primeira vez que aparece
-        Bitmap cruz(int b) {
-            Bitmap x = nCruz.get(b);
-            if (x == null) {
-                final float r = raio();
-                x = visual == HUD ? DesenhoNeon.imagem(r * 1.3f, (c, px, py) -> DesenhoHud.cruz(c, px, py, r, b))
-                        : DesenhoNeon.imagem(r * 1.3f, (c, px, py) -> DesenhoNeon.cruz(c, px, py, r, b, 1));
-                nCruz.put(b, x);
-            }
-            return x;
+        Nodo(String id, Tipo tipo, int bits, int glowColor, int ax, int ay,
+             float dx0, float dy0, float w0, float h0, String assetKey) {
+            this.id = id;
+            this.tipo = tipo;
+            this.bits = bits;
+            this.glowColor = glowColor;
+            this.ax = ax;
+            this.ay = ay;
+            this.dx0 = dx0;
+            this.dy0 = dy0;
+            this.w0 = w0;
+            this.h0 = h0;
+            this.assetKey = assetKey;
+            this.dx = dx0;
+            this.dy = dy0;
         }
     }
 
-    private static final String LAYOUT = "luta1."; // posições do layout de ícones (as do primeiro ficam de lado)
-    private final float densidade;
-    private float dp; // dp de verdade vezes o encaixe na altura da tela (onSizeChanged)
-    private final List<Controle> controles = new ArrayList<>();
-    private final SharedPreferences prefs;
-    private final Saida saida;
-    private final Vibrator vibrador;
-    private float tamanho = 1f, opacidade = 0.8f;
-    private boolean vibrar = true, escondidos, editando, menuAberto;
-    // visual: 1 Cristal (vidro, Aero), 2 Minimalista (traço; máscara 3D ao tocar), 3 Neon (isométrico), 4 HUD (a linguagem
-    // do HUD da luta, DesenhoHud); o 0 não é usado (os números ficam como estão nas preferências gravadas)
-    private static final String[] VISUAIS = {null, Tr.t("Cristal"), Tr.t("Minimalista"), Tr.t("Neon"), "HUD"},
-            VISUAIS_ID = {null, "cristal", "minimalista", "neon", "hud"};
-    private static final int NEON = 3, HUD = 4;
-    private int visual;
-    // direcional: 0 analógico neon fixo, 1 analógico neon flutuante (aparece onde o dedo encosta), 2 cruz
-    private static final String[] ESTILOS = {Tr.t("Neon"), Tr.t("Flutuante"), Tr.t("Cruz")}, ESTILOS_ID = {"neon", "flutuante", "cruz"};
-    private int estilo;
-    // contexto dito pelo jogo (GameActivity.contexto): -1 desconhecido (tudo), 0 menu (só voltar; o toque vai à tela),
-    // 1 seleção de personagem (direcional, OK, voltar, START), 2 luta (tudo menos OK/voltar)
-    private int contexto = -1;
-    private final Runnable consultaContexto = new Runnable() {
-        @Override public void run() {
-            int c = GameActivity.contexto();
-            if (c != contexto) mudarContexto(c);
-            postDelayed(this, 150);
+    // Active pointer tracking
+    private static final class Dedo {
+        final int pointerId;
+        final boolean isCam;     // true if driving invisible right-half camera analog stick
+        final float startX, startY;
+        Nodo nodo;
+        Dedo(int id, boolean isCam, float x, float y, Nodo nodo) {
+            this.pointerId = id;
+            this.isCam = isCam;
+            this.startX = x;
+            this.startY = y;
+            this.nodo = nodo;
         }
-    };
-    private boolean autoEscondidos; // um controle físico mexeu: some até o próximo toque
-    private int dedoTela = -1;      // o dedo que está no painel de toque do Vita
-    private int botoes;
-    private final Paint colar = new Paint(Paint.FILTER_BITMAP_FLAG);
-    private final RectF[] itens = new RectF[13];
-    private final float[] meioAjuste = new float[13]; // Cristal: x entre o − e o + de cada ajuste
-    private int selMenu;            // o item do menu na mão do controle
-    private boolean menuNoControle; // o menu está sendo usado pelo controle: a linha escolhida acende
+    }
+
+    private final Context ctx;
+    private final Saida saida;
+    private final SharedPreferences prefs;
+    private final Vibrator vibrator;
+    private float dp = 1f;
+    private int W, H;
+
+    // Loaded bitmaps
+    private final Map<String, Bitmap> bmps = new HashMap<>();
+
+    // Layout nodes
+    private final List<Nodo> nodos = new ArrayList<>();
+    private final Map<Integer, Dedo> dedos = new HashMap<>();
+
+    // Settings
+    private float opacidade = 0.85f;
+    private float escala = 1.00f;
+    private float dpadGap = 1.00f;    // spacing multiplier inside D-Pad cluster (0.70..1.60)
+    private float faceGap = 1.00f;    // spacing multiplier inside Combat cluster (0.70..1.60)
+    private float camSens = 1.35f;    // invisible right-half camera sensitivity (0.50..2.50)
+    private boolean vibrar = true;
+    private boolean escondidos = false;
+
+    // Modes & state
+    private boolean previa = false;
+    private Bitmap fundoPrevia = null;
+    private boolean controleFisico = false;
+    private boolean menuAberto = false;
+    private boolean editando = false;
+    private int menuSel = 0;
+
+    // Edit drag state
+    private int editPointerId = -1;
+    private Nodo editNodo = null;
+    private float editOffX, editOffY;
+    private final Deque<String> undoStack = new ArrayDeque<>();
+
+    // Output state
+    private int outBotoes = 0;
+    private int outLx = 128, outLy = 128, outRx = 128, outRy = 128;
+
+    // Paints
+    private final Paint pBmp = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+    private final Paint pGlow = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint pDim = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint pCard = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint pStroke = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint pText = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint pSub = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint pBtn = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint pBtnTxt = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final RectF tmpRect = new RectF();
+    private final RectF menuBox = new RectF();
+    private final List<MenuItem> menuItems = new ArrayList<>();
+
+    // Edit banner hitboxes
+    private final RectF bannerDone = new RectF();
+    private final RectF bannerUndo = new RectF();
+    private final RectF bannerReset = new RectF();
+
+    // Invisible camera touch visual hint (subtle ring only when actively dragging)
+    private boolean camActive = false;
+    private float camAnchorX, camAnchorY, camCurX, camCurY;
+
+    // Glow colors per button
+    private static final int GLOW_RED    = 0xFFFF2E2E;
+    private static final int GLOW_BLUE   = 0xFF2EA8FF;
+    private static final int GLOW_GOLD   = 0xFFFFCA28;
+    private static final int GLOW_GREEN  = 0xFF28E882;
+    private static final int GLOW_DPAD   = 0xFFFF3838;
+    private static final int GLOW_SILVER = 0xFFE2E8F0;
+
+    // Menu item model
+    private static final class MenuItem {
+        final int id;
+        final String label;
+        final String value;
+        final boolean hasStepper;
+        final boolean danger;
+        final RectF rect = new RectF();
+        final RectF minusRect = new RectF();
+        final RectF plusRect = new RectF();
+
+        MenuItem(int id, String label, String value, boolean hasStepper, boolean danger) {
+            this.id = id;
+            this.label = label;
+            this.value = value;
+            this.hasStepper = hasStepper;
+            this.danger = danger;
+        }
+    }
+
+    private static final int M_CONTINUE = 0;
+    private static final int M_EDIT = 1;
+    private static final int M_OPACITY = 2;
+    private static final int M_SCALE = 3;
+    private static final int M_DPAD_GAP = 4;
+    private static final int M_FACE_GAP = 5;
+    private static final int M_CAM_SENS = 6;
+    private static final int M_VIBRATE = 7;
+    private static final int M_HIDE = 8;
+    private static final int M_GRAPHICS = 9;
+    private static final int M_RESET = 10;
+    private static final int M_LAUNCHER = 11;
+    private static final int M_QUIT = 12;
 
     ControlesView(Context ctx, Saida saida) {
         super(ctx);
+        this.ctx = ctx;
         this.saida = saida;
-        densidade = dp = ctx.getResources().getDisplayMetrics().density;
-        prefs = ctx.getSharedPreferences("controles", Context.MODE_PRIVATE);
-        DesenhoLuta.iniciar(ctx);
-        if (Estilo.titulo == android.graphics.Typeface.DEFAULT_BOLD) Estilo.carregar(ctx); // a fonte do visual HUD
-        vibrador = (Vibrator) ctx.getSystemService(Context.VIBRATOR_SERVICE);
-        // Distâncias em dp a partir da âncora (0 esquerda/topo, 1 centro, 2 direita/base). Direita: o losango dos botões
-        // de face e, num arco por cima, defender, magia e usar; esquerda: o analógico grande e a cruz pequena no alto.
-        // Layout de luta (SFxT): o direcional de oito setores à esquerda; à direita socos em cima (LP MP HP = quadrado,
-        // triângulo, R) e chutes embaixo (LK MK HK = cruz, círculo, L), como no Vita; acima, os atalhos de três
-        // botões (3P, 3K) e o TAG (MP+MK, troca de lutador). START, SELECT e o ≡ no alto, no meio.
-        controles.add(new Controle("lp", Tipo.BOTAO, QUADRADO, 0, 0, null, "LP", false, 2, 2, 190, 124, 30));
-        controles.add(new Controle("mp", Tipo.BOTAO, TRIANGULO, 0, 0, null, "MP", false, 2, 2, 118, 124, 30));
-        controles.add(new Controle("hp", Tipo.BOTAO, R2, 0, 0, null, "HP", false, 2, 2, 46, 124, 30));
-        controles.add(new Controle("lk", Tipo.BOTAO, CRUZ, 0, 0, null, "LK", false, 2, 2, 190, 52, 30));
-        controles.add(new Controle("mk", Tipo.BOTAO, CIRCULO, 0, 0, null, "MK", false, 2, 2, 118, 52, 30));
-        controles.add(new Controle("hk", Tipo.BOTAO, L2, 0, 0, null, "HK", false, 2, 2, 46, 52, 30));
-        controles.add(new Controle("3p", Tipo.BOTAO, QUADRADO | TRIANGULO | R2, 0, 0, null, "3P", false, 2, 2, 190, 190, 20));
-        controles.add(new Controle("tag", Tipo.BOTAO, TRIANGULO | CIRCULO, 0, 0, null, "TAG", false, 2, 2, 118, 190, 20));
-        controles.add(new Controle("3k", Tipo.BOTAO, CRUZ | CIRCULO | L2, 0, 0, null, "3K", false, 2, 2, 46, 190, 20));
-        controles.add(new Controle("dpad", Tipo.ANALOGICO, 0, 0, 0, null, null, true, 0, 2, 104, 100, 76));
-        controles.add(new Controle("sel", Tipo.BOTAO, SELECT, Icones.PAUSA, Desenho.CINZA, null, null, true, 1, 0, -70, 30, 18));
-        controles.add(new Controle("sta", Tipo.BOTAO, START, Icones.INICIAR, Desenho.CINZA, null, null, false, 1, 0, 70, 30, 18));
-        controles.add(new Controle("menu", Tipo.MENU, 0, 0, 0, null, null, false, 1, 0, 0, 30, 22));
-        // seleção de personagem e menus: confirmar (cruz) e voltar (círculo), à direita embaixo
-        controles.add(new Controle("ok", Tipo.BOTAO, CRUZ, 0, 0, null, Tr.t("OK"), false, 2, 2, 84, 84, 36));
-        controles.add(new Controle("voltar", Tipo.BOTAO, CIRCULO, 0, 0, null, Tr.t("VOLTAR"), false, 2, 2, 176, 62, 28));
-        ler();
+        this.dp = ctx.getResources().getDisplayMetrics().density;
+        this.prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        this.vibrator = (Vibrator) ctx.getSystemService(Context.VIBRATOR_SERVICE);
+
+        setFocusable(true);
+        setFocusableInTouchMode(true);
+        setClickable(true);
+
+        pText.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+        pSub.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL));
+        pBtnTxt.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+
+        carregarAssets();
+        criarNodos();
+        carregarPrefs();
     }
 
-    private void ler() {
-        tamanho = prefs.getFloat("tamanho", 1f);
-        opacidade = prefs.getFloat("opacidade", 0.8f);
-        vibrar = prefs.getBoolean("vibrar", true);
-        escondidos = prefs.getBoolean("escondidos", false);
-        visual = java.util.Arrays.asList(VISUAIS_ID).indexOf(prefs.getString("visual", "neon"));
-        if (visual <= 0) visual = HUD;
-        estilo = Math.max(0, java.util.Arrays.asList(ESTILOS_ID).indexOf(prefs.getString("direcional", "neon")));
-        if (!prefs.getBoolean("v3", false)) { // uma vez: volta ao visual do DualSense (Cristal) e mostra os controles
-            visual = 1;
-            escondidos = false;
-            prefs.edit().putBoolean("v3", true).putString("visual", "cristal").putBoolean("escondidos", false).apply();
-        }
-        if (!prefs.getBoolean("v4", false)) { // uma vez: o visual Neon passa a ser o padrão
-            visual = NEON;
-            prefs.edit().putBoolean("v4", true).putString("visual", "neon").apply();
-        }
-        if (!prefs.getBoolean("v5", false)) { // uma vez: o visual HUD passa a ser o padrão
-            visual = HUD;
-            prefs.edit().putBoolean("v5", true).putString("visual", "hud").apply();
-        }
-        for (Controle c : controles) {
-            c.dx = prefs.getFloat(LAYOUT + c.id + ".x", c.dx0);
-            c.dy = prefs.getFloat(LAYOUT + c.id + ".y", c.dy0);
-            c.tam = prefs.getFloat(LAYOUT + c.id + ".t", c.tam0);
-        }
-        layoutPronto = prefs.getInt("layout_pronto", 0);
-    }
+    // ---- Public/package-private API expected by GameActivity ----
 
-    private void gravar() {
-        SharedPreferences.Editor e = prefs.edit();
-        e.putFloat("tamanho", tamanho).putFloat("opacidade", opacidade).putBoolean("vibrar", vibrar)
-                .putBoolean("escondidos", escondidos).putString("visual", VISUAIS_ID[visual])
-                .putString("direcional", ESTILOS_ID[estilo]);
-        for (Controle c : controles)
-            e.putFloat(LAYOUT + c.id + ".x", c.dx).putFloat(LAYOUT + c.id + ".y", c.dy).putFloat(LAYOUT + c.id + ".t", c.tam);
-        e.putInt("layout_pronto", layoutPronto);
-        e.apply();
-    }
-
-    // ---------------------------------------------------------------- layouts prontos
-    // Só os botões de luta mudam (direcional, START/SELECT e ≡ ficam onde estão). Valores: dx e dy em dp a partir do
-    // canto de baixo à direita e o raio. -1 = mexido à mão (Personalizado).
-    private static final String[] LAYOUTS = {Tr.t("Padrão"), Tr.t("Arcade (8 botões)"), Tr.t("Arcade (6 botões)")};
-    private static final String[] LAYOUT_IDS = {"lp", "mp", "hp", "3p", "lk", "mk", "hk", "3k", "tag"};
-    // Arcade de 8 (painel Vewlix): socos em cima, chutes embaixo, 3P e 3K na quarta coluna, as colunas do meio mais
-    // altas como no painel; o TAG pequeno acima, entre HP e 3P
-    private static final float[][] ARCADE8 = {
-            {254, 119, 28}, {184, 139, 28}, {114, 134, 28}, {44, 125, 28},
-            {254, 52, 28}, {184, 72, 28}, {114, 67, 28}, {44, 58, 28}, {79, 196, 19}};
-    // Arcade de 6: as duas fileiras escalonadas e, por cima, 3P · TAG · 3K pequenos
-    private static final float[][] ARCADE6 = {
-            {196, 118, 30}, {126, 134, 30}, {56, 128, 30}, {196, 200, 18},
-            {196, 50, 30}, {126, 66, 30}, {56, 60, 30}, {56, 202, 18}, {126, 214, 18}};
-    private int layoutPronto; // índice em LAYOUTS, -1 personalizado
-
-    private String nomeLayout() { return layoutPronto >= 0 && layoutPronto < LAYOUTS.length ? LAYOUTS[layoutPronto] : Tr.t("Personalizado"); }
-
-    private void aplicarLayout(int qual) {
-        layoutPronto = qual;
-        for (Controle c : controles) {
-            int k = java.util.Arrays.asList(LAYOUT_IDS).indexOf(c.id);
-            if (k < 0) continue;
-            if (qual == 0) { c.dx = c.dx0; c.dy = c.dy0; c.tam = c.tam0; continue; }
-            float[] v = (qual == 1 ? ARCADE8 : ARCADE6)[k];
-            c.dx = v[0]; c.dy = v[1]; c.tam = v[2];
-        }
-        redesenhar();
-    }
-
-    private void redesenhar() {
-        for (Controle c : controles) c.desenhar();
+    void previa(boolean p) {
+        this.previa = p;
         invalidate();
     }
 
-    @Override
-    protected void onSizeChanged(int w, int h, int ow, int oh) {
-        // o layout foi montado para 420 dp de altura: tela mais baixa (20:9) encolhe tudo na mesma proporção
-        if (h > 0) dp = densidade * Math.min(1f, h / densidade / 420f);
-        if (w > 0 && h > 0) redesenhar();
+    void fundoPrevia(Bitmap img) {
+        this.fundoPrevia = img;
+        invalidate();
     }
 
-    // um controle físico mexeu: os botões da tela somem até alguém tocar na tela
     void controleFisico() {
-        if (previa) return; // arrumando os botões da tela: eles não somem
-        if (!autoEscondidos) {
-            autoEscondidos = true;
-            soltarTudo();
+        if (!controleFisico) {
+            controleFisico = true;
             invalidate();
         }
     }
 
-    private boolean visiveis() { return !escondidos && !autoEscondidos; }
-
-    // o controle faz sentido na cena atual?
-    // OK e VOLTAR só existem na seleção de personagem: na prévia não aparecem
-    private static boolean soDaSelecao(Controle k) { return k.id.equals("ok") || k.id.equals("voltar"); }
-
-    private boolean noContexto(Controle k) {
-        if (k.tipo == Tipo.MENU) return true;
-        boolean util = k.id.equals("ok") || k.id.equals("voltar");
-        switch (contexto) {
-            // menu: só voltar; o resto é toque na tela (o SFxT lê pelo SceSystemGesture, hle_gesture.cpp)
-            case 0: return k.id.equals("voltar");
-            case 1: return util || k.tipo == Tipo.DIRECIONAL || k.tipo == Tipo.ANALOGICO || k.bits == START;    // seleção de personagem
-            default: return !util;                                                  // luta (ou desconhecido)
-        }
+    boolean menuAberto() {
+        return menuAberto;
     }
 
-    private void mudarContexto(int c) {
-        contexto = c;
-        for (Controle k : controles)
-            if (!noContexto(k) && k.dedo >= 0) { // solta o que sumiu
-                k.dedo = -1; k.apertado = false; k.braco = 0; k.kx = k.ky = 0; k.fx = Float.NaN;
-            }
-        enviar();
+    void alternarMenu() {
+        if (editando) {
+            editando = false;
+            salvarPrefs();
+            invalidate();
+            return;
+        }
+        menuAberto = !menuAberto;
+        if (menuAberto) {
+            soltarTudo();
+            menuSel = 0;
+        }
         invalidate();
     }
 
-    @Override
-    protected void onAttachedToWindow() {
-        super.onAttachedToWindow();
-        post(consultaContexto);
-    }
-
-    @Override
-    protected void onDetachedFromWindow() {
-        removeCallbacks(consultaContexto);
-        super.onDetachedFromWindow();
-    }
-
-    // ---------------------------------------------------------------- desenho
-    @Override
-    protected void onDraw(Canvas c) {
-        int alfa = (int) (opacidade * 255);
-        boolean animando = false;
-        long agora = android.os.SystemClock.uptimeMillis();
-        float passo = ultimoQuadro == 0 ? 16 : Math.min(50, agora - ultimoQuadro);
-        ultimoQuadro = agora;
-        if (previa && editando && !menuAberto) painelPrevia(c);
-        else pvCaixa.setEmpty();
-        for (Controle k : controles) {
-            if (previa && soDaSelecao(k)) continue;
-            if (k.tipo != Tipo.MENU && !visiveis() && !editando) continue;
-            if (!editando && !noContexto(k)) continue;
-            colar.setAlpha(k.tipo == Tipo.MENU ? Math.max(alfa, 170) : alfa);
-            float cx = k.cx(), cy = k.cy();
-            if ((visual == NEON || visual == HUD) && k.nSolto != null) {
-                animando |= desenharNeon(c, k, cx, cy, alfa, agora, passo);
-                if (editando) contornoEdicao(c, k, cx, cy);
-                continue;
-            }
-            switch (k.tipo) {
-                case DIRECIONAL:
-                    if (k.base == null) break;
-                    centro(c, k.base, cx, cy);
-                    { // braços (1 cima, 2 direita, 4 baixo, 8 esquerda) -> setor 0..7 no sentido horário
-                        int[] setor = {-1, 0, 2, 1, 4, -1, 3, -1, 6, 7, -1, -1, 5, -1, -1, -1};
-                        int st = setor[k.braco & 15];
-                        if (st >= 0 && k.bracos != null && st < k.bracos.length) centro(c, k.bracos[st], cx, cy);
-                    }
-                    break;
-                case ANALOGICO:
-                    if (k.base == null) break;
-                    centro(c, k.base, cx, cy);
-                    float alc = k.raio() * 0.55f;
-                    centro(c, k.dedo >= 0 ? k.preso : k.solto, cx + k.kx * alc, cy + k.ky * alc);
-                    break;
-                default:
-                    Bitmap b = k.apertado ? k.preso : k.solto;
-                    if (b != null) centro(c, b, cx, cy);
-            }
-            if (editando) contornoEdicao(c, k, cx, cy);
-        }
-        if (animando && !menuAberto) postInvalidateOnAnimation();
-        if (editando && !previa) {
-            faixa(c, Tr.t("Arraste os controles  ·  toque no ≡ para terminar"));
-            botoesEdicao(c);
-        }
-        if (previa && !menuAberto) botaoLancador(c);
-        else btLancador.setEmpty();
-        if (menuAberto) painel(c);
-        avisarTopoLivre();
-    }
-
-    private long ultimoQuadro;
-
-    private void contornoEdicao(Canvas c, Controle k, float cx, float cy) {
-        if (k.tipo == Tipo.MENU) return; // contorno tracejado no que dá para arrastar
-        Paint e = new Paint(Paint.ANTI_ALIAS_FLAG);
-        e.setStyle(Paint.Style.STROKE);
-        e.setStrokeWidth(1.5f * dp);
-        e.setColor(visual == NEON ? 0xAA22E1FF : 0xAAFF8A30);
-        e.setPathEffect(new android.graphics.DashPathEffect(new float[]{6 * dp, 4 * dp}, 0));
-        c.drawCircle(cx, cy, k.raio() * 1.08f, e);
-    }
-
-    private final Paint neonColar = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.ANTI_ALIAS_FLAG);
-    private final Paint neonOnda = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final android.graphics.Matrix neonM = new android.graphics.Matrix();
-
-    private void colarNeon(Canvas c, Bitmap b, float cx, float cy, float escala, float giro, int alfa) {
-        if (b == null || alfa <= 0) return;
-        neonM.reset();
-        neonM.postTranslate(-b.getWidth() / 2f, -b.getHeight() / 2f);
-        if (giro != 0) neonM.postRotate(giro);
-        if (escala != 1) neonM.postScale(escala, escala);
-        neonM.postTranslate(cx, cy);
-        neonColar.setAlpha(Math.max(0, Math.min(255, alfa)));
-        c.drawBitmap(b, neonM, neonColar);
-    }
-
-    // Neon: animações (afundar ao apertar, onda de luz, quique ao soltar, aro girando); true = ainda animando
-    private boolean desenharNeon(Canvas c, Controle k, float cx, float cy, int alfa, long agora, float passo) {
-        boolean anim = false;
-        if (k.tipo == Tipo.DIRECIONAL) {
-            boolean ativo = k.dedo >= 0;
-            boolean flutua = estilo == 1;
-            int a = flutua && !ativo ? Math.round(alfa * 0.35f) : alfa; // flutuante parado: só um fantasma no lugar
-            if (estilo == 2) { // cruz
-                colarNeon(c, k.cruz(k.braco & 15), cx, cy, 1, 0, a);
-                return false;
-            }
-            float alvo = ativo ? 1 : 0;
-            k.afundar += (alvo - k.afundar) * Math.min(1, passo / 90f);
-            if (Math.abs(alvo - k.afundar) > 0.01f) anim = true;
-            colarNeon(c, k.nSolto, cx, cy, 1, 0, Math.round(a * (1 - k.afundar)));
-            colarNeon(c, k.nPreso, cx, cy, 1, 0, Math.round(a * k.afundar));
-            if (ativo) { k.giro = (k.giro + passo * 0.25f) % 360; anim = true; }
-            colarNeon(c, k.nAro, cx, cy, 1, visual == HUD ? 0 : k.giro, a);
-            float alc = k.raio() * 0.5f;
-            colarNeon(c, ativo ? k.nTopoPreso : k.nTopo, cx + k.kx * alc, cy + k.ky * alc, 1, 0, a);
-            return anim;
-        }
-        // botões: a face afunda rápido ao apertar e volta com um quique
-        float alvo = k.apertado ? 1 : 0;
-        float vel = k.apertado ? passo / 45f : passo / 110f;
-        if (k.afundar < alvo) k.afundar = Math.min(alvo, k.afundar + vel);
-        else if (k.afundar > alvo) k.afundar = Math.max(alvo, k.afundar - vel);
-        if (k.afundar != alvo) anim = true;
-        float escala = 1;
-        if (k.soltouT >= 0) {
-            float t = (agora - k.soltouT) / 240f;
-            if (t < 1) { escala = 1 + 0.07f * (float) Math.sin(t * Math.PI) * (1 - t); anim = true; }
-            else k.soltouT = -1;
-        }
-        colarNeon(c, k.nSolto, cx, cy, escala, 0, Math.round(alfa * (1 - k.afundar)));
-        colarNeon(c, k.nPreso, cx, cy, escala, 0, Math.round(alfa * k.afundar));
-        if (k.ondaT >= 0) { // onda de luz que sai do botão
-            float t = (agora - k.ondaT) / 380f;
-            if (t < 1) {
-                int[] cor = visual == HUD ? new int[]{0, DesenhoHud.corDestaque(k.golpe() ? k.rotulo : null)}
-                        : DesenhoNeon.cores(k.golpe() ? k.rotulo : null);
-                float e = 1 - (1 - t) * (1 - t), r = k.raio() * (1.0f + 0.8f * e);
-                neonOnda.setStyle(Paint.Style.STROKE);
-                neonOnda.setStrokeWidth(k.raio() * 0.12f * (1 - t));
-                neonOnda.setColor((cor[1] & 0x00FFFFFF) | (Math.round(alfa * 0.85f * (1 - t)) << 24));
-                c.drawCircle(cx, cy, r, neonOnda);
-                anim = true;
-            } else k.ondaT = -1;
-        }
-        return anim;
-    }
-
-    // o aviso de troféu desce para baixo dos controles que cruzam o meio de cima da tela (pausa, ≡, ...)
-    private void avisarTopoLivre() {
-        float w = getWidth(), h = getHeight();
-        if (w <= 0 || h <= 0) return;
-        float baixo = 0;
-        for (Controle k : controles) {
-            if (previa && soDaSelecao(k)) continue;
-            if (k.tipo != Tipo.MENU && !visiveis() && !editando) continue;
-            if (!editando && !noContexto(k)) continue;
-            float r = k.raio() * (k.tipo == Tipo.BOTAO ? 1.1f : 1f), cx = k.cx(), cy = k.cy();
-            if (Math.abs(cx - w / 2) > w * 0.26f + r || cy - r > h * 0.45f) continue;
-            baixo = Math.max(baixo, cy + r);
-        }
-        float frac = baixo / h;
-        if (Math.abs(frac - topoLivre) < 0.002f) return;
-        topoLivre = frac;
-        GameActivity.topoLivreTrofeu(frac);
-    }
-
-    private void comecarEdicao() {
-        antesDeEditar = new float[controles.size() * 3];
-        for (int i = 0; i < controles.size(); i++) {
-            antesDeEditar[3 * i] = controles.get(i).dx;
-            antesDeEditar[3 * i + 1] = controles.get(i).dy;
-            antesDeEditar[3 * i + 2] = controles.get(i).tam;
-        }
-        antesLayout = layoutPronto;
-        antesOp = opacidade;
-        antesTam = tamanho;
-        antesVisual = visual;
-        antesEstilo = estilo;
-        antesVibrar = vibrar;
-        editando = true;
-        escondidos = false;
-        menuAberto = false;
-    }
-    private float antesOp, antesTam;
-    private int antesVisual, antesEstilo, antesLayout;
-    private boolean antesVibrar;
-
-    // sai do modo de edição (as posições ficam) e volta ao menu, de onde ele veio
-    private void terminarEdicao() {
-        if (previa) return;
-        editando = false;
-        arrastado = null;
-        menuAberto = true;
-        gravar();
-        tique();
-        invalidate();
-    }
-
-    private void desfazerEdicao() {
-        if (antesDeEditar == null) return;
-        boolean tamMudou = false;
-        for (int i = 0; i < controles.size() && 3 * i + 2 < antesDeEditar.length; i++) {
-            Controle c = controles.get(i);
-            c.dx = antesDeEditar[3 * i];
-            c.dy = antesDeEditar[3 * i + 1];
-            if (c.tam != antesDeEditar[3 * i + 2]) { c.tam = antesDeEditar[3 * i + 2]; tamMudou = true; }
-        }
-        layoutPronto = antesLayout;
-        opacidade = antesOp;
-        vibrar = antesVibrar;
-        if (tamMudou || tamanho != antesTam || visual != antesVisual || estilo != antesEstilo) {
-            tamanho = antesTam;
-            visual = antesVisual;
-            estilo = antesEstilo;
-            redesenhar();
-        }
-        gravar();
-        tique();
-        invalidate();
-    }
-
-    // o voltar do sistema: sai da edição ou fecha o menu; false se não havia nada aberto
     boolean voltar() {
-        if (previa) return false; // a GameActivity volta ao lançador
-        if (editando) { terminarEdicao(); return true; }
-        if (menuAberto) { menuAberto = false; invalidate(); return true; }
+        if (editando) {
+            editando = false;
+            salvarPrefs();
+            invalidate();
+            return true;
+        }
+        if (menuAberto) {
+            menuAberto = false;
+            invalidate();
+            return true;
+        }
         return false;
     }
 
-    // na prévia: "‹ Voltar ao lançador" no meio, embaixo (entre os analógicos)
-    private void botaoLancador(Canvas c) {
-        String s = Tr.t("Voltar ao lançador");
-        Paint t = Estilo.texto(dp, Estilo.T_BOTAO, 0xFF1C1C1E);
-        t.setTextSize(15 * dp);
-        float h = 44 * dp, w = t.measureText(s) + 64 * dp, cx = getWidth() / 2f, cy = getHeight() - 36 * dp - h / 2;
-        btLancador.set(cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2);
-        Estilo.sombra(c, btLancador, h / 2, dp, 0.5f);
-        Paint f = new Paint(Paint.ANTI_ALIAS_FLAG);
-        f.setShader(new LinearGradient(0, btLancador.top, 0, btLancador.bottom, 0xFFFFFFFF, 0xFFEDEDF0, Shader.TileMode.CLAMP));
-        c.drawPath(Estilo.capsula(btLancador), f);
-        Paint seta = new Paint(Paint.ANTI_ALIAS_FLAG); // ‹ desenhada, como os ícones de traço do lançador
-        seta.setStyle(Paint.Style.STROKE);
-        seta.setStrokeWidth(2 * dp);
-        seta.setStrokeCap(Paint.Cap.ROUND);
-        seta.setStrokeJoin(Paint.Join.ROUND);
-        seta.setColor(0xFF1C1C1E);
-        float sx = btLancador.left + 24 * dp;
-        Path p = new Path();
-        p.moveTo(sx + 4 * dp, cy - 6 * dp);
-        p.lineTo(sx - 2 * dp, cy);
-        p.lineTo(sx + 4 * dp, cy + 6 * dp);
-        c.drawPath(p, seta);
-        c.drawText(s, sx + 16 * dp, cy + t.getTextSize() * 0.36f, t);
-    }
-
-    // "‹ Voltar" e "Desfazer" embaixo da faixa, no meio
-    private void botoesEdicao(Canvas c) {
-        String v = "‹  " + Tr.t("Voltar"), d = Tr.t("Desfazer");
-        Paint t = new Paint(Paint.ANTI_ALIAS_FLAG);
-        t.setTypeface(DesenhoAero.SISTEMA);
-        t.setTextSize(14 * dp);
-        t.setTextAlign(Paint.Align.CENTER);
-        float h = 38 * dp, gap = 12 * dp, cy = 74 * dp + 17 * dp + 12 * dp + h / 2;
-        float wv = t.measureText(v) + 40 * dp, wd = t.measureText(d) + 40 * dp, x0 = getWidth() / 2f - (wv + gap + wd) / 2;
-        btVoltar.set(x0, cy - h / 2, x0 + wv, cy + h / 2);
-        btDesfazer.set(btVoltar.right + gap, cy - h / 2, btVoltar.right + gap + wd, cy + h / 2);
-        for (int i = 0; i < 2; i++) {
-            RectF r = i == 0 ? btVoltar : btDesfazer;
-            Paint f = new Paint(Paint.ANTI_ALIAS_FLAG);
-            Paint a = new Paint(Paint.ANTI_ALIAS_FLAG);
-            a.setStyle(Paint.Style.STROKE);
-            a.setStrokeWidth(1.2f * dp);
-            if (i == 0) { // o principal: branco
-                f.setColor(0xF2FFFFFF);
-                a.setColor(0xFFFFFFFF);
-            } else {
-                f.setShader(new LinearGradient(0, r.top, 0, r.bottom, 0xD9303236, 0xF0101113, Shader.TileMode.CLAMP));
-                a.setColor(0x66FFFFFF);
-            }
-            Paint s = new Paint(Paint.ANTI_ALIAS_FLAG);
-            s.setColor(0x80000000);
-            s.setMaskFilter(new android.graphics.BlurMaskFilter(8 * dp, android.graphics.BlurMaskFilter.Blur.NORMAL));
-            c.drawRoundRect(new RectF(r.left, r.top + 4 * dp, r.right, r.bottom + 4 * dp), h / 2, h / 2, s);
-            c.drawRoundRect(r, h / 2, h / 2, f);
-            c.drawRoundRect(r, h / 2, h / 2, a);
-            t.setColor(i == 0 ? 0xFF101113 : 0xFFF7FAFF);
-            c.drawText(i == 0 ? v : d, r.centerX(), r.centerY() + t.getTextSize() * 0.36f, t);
-        }
-    }
-
-    // a arte do fundo da prévia, desfocada (três reduções com filtro): o que aparece por trás do vidro do painel
-    private Bitmap fundoBorrado;
-
-    void fundoPrevia(Bitmap img) {
-        if (img == null) return;
-        Bitmap a = Bitmap.createScaledBitmap(img, Math.max(1, img.getWidth() / 6), Math.max(1, img.getHeight() / 6), true);
-        Bitmap b = Bitmap.createScaledBitmap(a, Math.max(1, a.getWidth() / 4), Math.max(1, a.getHeight() / 4), true);
-        fundoBorrado = Bitmap.createScaledBitmap(b, a.getWidth(), a.getHeight(), true);
-        invalidate();
-    }
-
-    // o painel da prévia na linguagem do lançador (Estilo): vidro com a arte desfocada atrás, véu escuro, reflexo no
-    // alto, borda fina clara, cantos contínuos, Inter; os ajustes em cápsula e os botões em vidro
-    private void painelPrevia(Canvas c) {
-        float topoLivre = 58 * dp, baixo = getHeight() - 36 * dp - 44 * dp - 14 * dp;
-        float cab = 48 * dp, bot = 50 * dp, pad = 10 * dp;
-        float linha = Math.max(24 * dp, Math.min(32 * dp, (baixo - topoLivre - cab - bot - 2 * pad) / PV_ITENS.length));
-        float w = Math.min(getWidth() * 0.44f, 400 * dp), h = cab + linha * PV_ITENS.length + bot + 2 * pad;
-        float cy = (topoLivre + baixo) / 2;
-        pvCaixa.set(getWidth() / 2f - w / 2, cy - h / 2, getWidth() / 2f + w / 2, cy + h / 2);
-        RectF cx = pvCaixa;
-        float raio = 24 * dp;
-        Path forma = Estilo.squircle(cx, raio);
-        Estilo.sombra(c, cx, raio, dp, 0.45f);
-        if (fundoBorrado != null) {
-            c.save();
-            c.clipPath(forma);
-            c.drawBitmap(fundoBorrado, null, new RectF(0, 0, getWidth(), getHeight()), new Paint(Paint.FILTER_BITMAP_FLAG));
-            c.restore();
-        }
-        Paint f = new Paint(Paint.ANTI_ALIAS_FLAG);
-        f.setColor(((int) (255 * (fundoBorrado != null ? 0.40f : 0.78f)) << 24) | 0x16161A);
-        c.drawPath(forma, f);
-        f.setShader(new LinearGradient(0, cx.top, 0, cx.top + 64 * dp, 0x1FFFFFFF, 0x00FFFFFF, Shader.TileMode.CLAMP));
-        c.drawPath(forma, f);
-        Paint borda = new Paint(Paint.ANTI_ALIAS_FLAG);
-        borda.setStyle(Paint.Style.STROKE);
-        borda.setStrokeWidth(Math.max(1f, 0.75f * dp));
-        borda.setShader(new LinearGradient(0, cx.top, 0, cx.bottom, 0x52FFFFFF, 0x0AFFFFFF, Shader.TileMode.CLAMP));
-        c.drawPath(forma, borda);
-
-        float xl = cx.left + 22 * dp, xr = cx.right - 22 * dp;
-        Paint ti = Estilo.texto(dp, Estilo.T_TITULO, Estilo.TEXTO_1);
-        ti.setTextSize(19 * dp);
-        c.drawText(Tr.t("Controles na tela"), xl, cx.top + pad + 22 * dp, ti);
-        Paint di = Estilo.texto(dp, Estilo.T_NOTA, Estilo.TEXTO_2);
-        di.setTextSize(12 * dp);
-        c.drawText(Tr.t("Arraste os botões para mudar de lugar"), xl, cx.top + pad + 40 * dp, di);
-
-        String[] t = textosMenu();
-        Paint sep = new Paint();
-        sep.setColor(Estilo.SEPARADOR);
-        float y0 = cx.top + pad + cab;
-        for (int r = 0; r < PV_ITENS.length; r++) {
-            int i = PV_ITENS[r];
-            float y = y0 + linha * r;
-            pvLinhas[r] = new RectF(cx.left, y, cx.right, y + linha);
-            if (r > 0) c.drawRect(xl, y, xr, y + Math.max(1f, 0.5f * dp), sep);
-            String[] partes = t[i].split(" {3}");
-            Paint n = Estilo.texto(dp, Estilo.T_CORPO, Estilo.TEXTO_1);
-            n.setTextSize(Math.min(14.5f * dp, linha * 0.5f));
-            float mid = y + linha / 2, by = mid + n.getTextSize() * 0.36f;
-            c.drawText(partes[0], xl, by, n);
-            if (partes.length < 2) continue;
-            if (i == 1 || i == 2) { // − valor + numa cápsula só, como o seletor do lançador
-                float ch = Math.min(linha - 6 * dp, 26 * dp), cw = 128 * dp;
-                RectF cap = new RectF(xr - cw, mid - ch / 2, xr, mid + ch / 2);
-                Paint pf = new Paint(Paint.ANTI_ALIAS_FLAG);
-                pf.setColor(Estilo.PREENCHIDO);
-                c.drawPath(Estilo.capsula(cap), pf);
-                Paint pb = new Paint(Paint.ANTI_ALIAS_FLAG);
-                pb.setStyle(Paint.Style.STROKE);
-                pb.setStrokeWidth(Math.max(1f, 0.6f * dp));
-                pb.setColor(0x1FFFFFFF);
-                c.drawPath(Estilo.capsula(cap), pb);
-                float seg = 36 * dp;
-                c.drawRect(cap.left + seg, cap.top + 5 * dp, cap.left + seg + Math.max(1f, 0.5f * dp), cap.bottom - 5 * dp, sep);
-                c.drawRect(cap.right - seg, cap.top + 5 * dp, cap.right - seg + Math.max(1f, 0.5f * dp), cap.bottom - 5 * dp, sep);
-                Paint sinal = new Paint(Paint.ANTI_ALIAS_FLAG);
-                sinal.setColor(Estilo.TEXTO_1);
-                sinal.setStrokeWidth(1.6f * dp);
-                sinal.setStrokeCap(Paint.Cap.ROUND);
-                float sm = 5 * dp, xm = cap.left + seg / 2, xp = cap.right - seg / 2;
-                c.drawLine(xm - sm, mid, xm + sm, mid, sinal);
-                c.drawLine(xp - sm, mid, xp + sm, mid, sinal);
-                c.drawLine(xp, mid - sm, xp, mid + sm, sinal);
-                Paint v = Estilo.texto(dp, Estilo.T_LEGENDA, Estilo.TEXTO_1);
-                v.setTextSize(Math.min(13 * dp, linha * 0.45f));
-                v.setTextAlign(Paint.Align.CENTER);
-                c.drawText(partes[1], cap.centerX(), mid + v.getTextSize() * 0.36f, v);
-                pvMeio[r] = cap.centerX();
-            } else { // valor apagado e a seta: tocar troca
-                Paint sc = new Paint(Paint.ANTI_ALIAS_FLAG);
-                sc.setStyle(Paint.Style.STROKE);
-                sc.setStrokeWidth(1.6f * dp);
-                sc.setStrokeCap(Paint.Cap.ROUND);
-                sc.setStrokeJoin(Paint.Join.ROUND);
-                sc.setColor(Estilo.TEXTO_3);
-                Path seta = new Path();
-                seta.moveTo(xr - 5 * dp, mid - 5 * dp);
-                seta.lineTo(xr, mid);
-                seta.lineTo(xr - 5 * dp, mid + 5 * dp);
-                c.drawPath(seta, sc);
-                Paint v = Estilo.texto(dp, Estilo.T_CORPO, Estilo.TEXTO_2);
-                v.setTextSize(n.getTextSize());
-                v.setTextAlign(Paint.Align.RIGHT);
-                c.drawText(partes[1], xr - 14 * dp, by, v);
-                pvMeio[r] = 0;
-            }
-        }
-
-        // embaixo: Desfazer e Posições originais, cápsulas de vidro
-        Paint bt = Estilo.texto(dp, Estilo.T_BOTAO, Estilo.TEXTO_1);
-        bt.setTextSize(14 * dp);
-        bt.setTextAlign(Paint.Align.CENTER);
-        float bh = 38 * dp, gap = 10 * dp, byc = cx.bottom - pad - 4 * dp - bh / 2;
-        float bwd = (xr - xl - gap) / 2;
-        btDesfazer.set(xl, byc - bh / 2, xl + bwd, byc + bh / 2);
-        btOriginais.set(btDesfazer.right + gap, byc - bh / 2, xr, byc + bh / 2);
-        for (int k = 0; k < 2; k++) {
-            RectF r = k == 0 ? btDesfazer : btOriginais;
-            Path cp = Estilo.capsula(r);
-            Paint bf = new Paint(Paint.ANTI_ALIAS_FLAG);
-            bf.setColor(Estilo.SELECIONADO);
-            c.drawPath(cp, bf);
-            bf.setShader(new LinearGradient(0, r.top, 0, r.bottom, 0x1AFFFFFF, 0x00FFFFFF, Shader.TileMode.CLAMP));
-            c.drawPath(cp, bf);
-            Paint ba = new Paint(Paint.ANTI_ALIAS_FLAG);
-            ba.setStyle(Paint.Style.STROKE);
-            ba.setStrokeWidth(Math.max(1f, 0.75f * dp));
-            ba.setShader(new LinearGradient(0, r.top, 0, r.bottom, 0x47FFFFFF, 0x0AFFFFFF, Shader.TileMode.CLAMP));
-            c.drawPath(cp, ba);
-            c.drawText(k == 0 ? Tr.t("Desfazer") : Tr.t("Posições originais"), r.centerX(), r.centerY() + bt.getTextSize() * 0.36f, bt);
-        }
-    }
-
-    // toque fora dos controles na prévia: botão de voltar, botões do painel ou uma linha de ajuste
-    private void tocarPrevia(float x, float y) {
-        if (btLancador.contains(x, y)) { tique(); saida.voltarAoLancador(); return; }
-        if (!pvCaixa.contains(x, y)) return;
-        if (btDesfazer.contains(x, y)) { desfazerEdicao(); return; }
-        if (btOriginais.contains(x, y)) { acionarItem(10, true); return; }
-        for (int r = 0; r < PV_ITENS.length; r++) {
-            if (pvLinhas[r] == null || !pvLinhas[r].contains(x, y)) continue;
-            int i = PV_ITENS[r];
-            boolean mais = pvMeio[r] <= 0 || x > pvMeio[r];
-            acionarItem(i, mais);
-            return;
-        }
-    }
-
-    private void centro(Canvas c, Bitmap b, float cx, float cy) {
-        c.drawBitmap(b, cx - b.getWidth() / 2f, cy - b.getHeight() / 2f, colar);
-    }
-
-    // aviso em cima: cápsula de vidro com o texto do sistema
-    private void faixa(Canvas c, String s) {
-        Paint t = new Paint(Paint.ANTI_ALIAS_FLAG);
-        t.setTypeface(DesenhoAero.SISTEMA);
-        t.setTextSize(13 * dp);
-        t.setTextAlign(Paint.Align.CENTER);
-        float w = t.measureText(s) + 36 * dp, cx = getWidth() / 2f, cy = 74 * dp;
-        RectF r = new RectF(cx - w / 2, cy - 17 * dp, cx + w / 2, cy + 17 * dp);
-        Paint f = new Paint(Paint.ANTI_ALIAS_FLAG);
-        f.setShader(new LinearGradient(0, r.top, 0, r.bottom, visual == 2 ? 0xE0303236 : 0xE0304662, visual == 2 ? 0xF0101113 : 0xF00C1420, Shader.TileMode.CLAMP));
-        c.drawRoundRect(r, r.height() / 2, r.height() / 2, f);
-        Paint a = new Paint(Paint.ANTI_ALIAS_FLAG);
-        a.setStyle(Paint.Style.STROKE);
-        a.setStrokeWidth(1 * dp);
-        a.setColor(0x59FFFFFF);
-        c.drawRoundRect(r, r.height() / 2, r.height() / 2, a);
-        t.setColor(0xFFF7FAFF);
-        c.drawText(s, cx, cy + t.getTextSize() * 0.36f, t);
-    }
-
-    // o menu dos controles
-    private String[] textosMenu() {
-        return new String[]{
-                Tr.t("Continuar"),
-                Tr.t("Opacidade   ") + Math.round(opacidade * 100) + "%",
-                Tr.t("Tamanho   ") + Math.round(tamanho * 100) + "%",
-                Tr.t("Vibração   ") + (vibrar ? Tr.t("ligada") : Tr.t("desligada")),
-                Tr.t("Visual   ") + VISUAIS[visual],
-                Tr.t("Direcional   ") + ESTILOS[estilo],
-                Tr.t("Layout   ") + nomeLayout(),
-                Tr.t("Opções gráficas"),
-                escondidos ? Tr.t("Mostrar controles") : Tr.t("Esconder controles"),
-                Tr.t("Mudar posições"),
-                Tr.t("Posições originais"),
-                Tr.t("Voltar ao lançador"),
-                Tr.t("Fechar o jogo")};
-    }
-
-    private RectF caixaMenu() {
-        float w = Math.min(getWidth() * 0.62f, 460 * dp), h = Math.min(getHeight() * 0.9f, 400 * dp);
-        return new RectF((getWidth() - w) / 2, (getHeight() - h) / 2, (getWidth() + w) / 2, (getHeight() + h) / 2);
-    }
-
-    private void painel(Canvas c) { painelCristal(c); }
-
-    // o menu no visual Cristal: painel de vidro escuro de cantos grandes, texto do sistema, linhas finas entre os itens
-    private void painelCristal(Canvas c) {
-        Paint veu = new Paint();
-        veu.setColor(0x8C000000);
-        c.drawRect(0, 0, getWidth(), getHeight(), veu);
-        RectF cx = caixaMenu();
-        float raio = 22 * dp;
-        Paint sombra = new Paint(Paint.ANTI_ALIAS_FLAG);
-        sombra.setColor(0x99000000);
-        sombra.setMaskFilter(new android.graphics.BlurMaskFilter(24 * dp, android.graphics.BlurMaskFilter.Blur.NORMAL));
-        c.drawRoundRect(new RectF(cx.left, cx.top + 8 * dp, cx.right, cx.bottom + 8 * dp), raio, raio, sombra);
-        Paint corpo = new Paint(Paint.ANTI_ALIAS_FLAG);
-        // vidro neutro do lançador (Estilo): sem a arte atrás, o véu fica mais fechado
-        corpo.setShader(new LinearGradient(0, cx.top, 0, cx.bottom, new int[]{0xEB222228, 0xF016161A, 0xF50E0E12}, null, Shader.TileMode.CLAMP));
-        Path forma = Estilo.squircle(cx, raio);
-        c.drawPath(forma, corpo);
-        c.save();
-        c.clipPath(forma);
-        Paint brilho = new Paint(Paint.ANTI_ALIAS_FLAG); // o brilho do Aero na parte de cima
-        RectF ov = new RectF(cx.left - cx.width() * 0.1f, cx.top - cx.height() * 0.32f, cx.right + cx.width() * 0.1f, cx.top + cx.height() * 0.22f);
-        brilho.setShader(new LinearGradient(0, cx.top, 0, cx.top + 64 * dp, 0x1FFFFFFF, 0x00FFFFFF, Shader.TileMode.CLAMP));
-        c.drawRect(cx, brilho);
-        c.restore();
-        Paint aro = new Paint(Paint.ANTI_ALIAS_FLAG);
-        aro.setStyle(Paint.Style.STROKE);
-        aro.setStrokeWidth(Math.max(1f, 0.75f * dp));
-        aro.setShader(new LinearGradient(0, cx.top, 0, cx.bottom, 0x52FFFFFF, 0x0AFFFFFF, Shader.TileMode.CLAMP));
-        c.drawPath(forma, aro);
-
-        String[] t = textosMenu();
-        float topo = cx.top + 12 * dp, passo = (cx.height() - 24 * dp) / t.length;
-        Paint linha = new Paint();
-        linha.setColor(Estilo.SEPARADOR);
-        for (int i = 0; i < t.length; i++) {
-            float y = topo + passo * i;
-            itens[i] = new RectF(cx.left, y, cx.right, y + passo);
-            if (i > 0) c.drawRect(cx.left + 20 * dp, y, cx.right - 20 * dp, y + Math.max(1f, 0.6f * dp), linha);
-            if (menuNoControle && i == selMenu) { // a linha na mão do controle
-                Paint sel = new Paint(Paint.ANTI_ALIAS_FLAG);
-                sel.setColor(Estilo.SELECIONADO);
-                RectF q = new RectF(cx.left + 10 * dp, y + 1.5f * dp, cx.right - 10 * dp, y + passo - 1.5f * dp);
-                c.drawRoundRect(q, 10 * dp, 10 * dp, sel);
-                Paint aroSel = new Paint(Paint.ANTI_ALIAS_FLAG);
-                aroSel.setStyle(Paint.Style.STROKE);
-                aroSel.setStrokeWidth(1.4f * dp);
-                aroSel.setColor(0xB3FFFFFF);
-                c.drawRoundRect(q, 10 * dp, 10 * dp, aroSel);
-            }
-            boolean ajuste = i >= 1 && i <= 2;
-            String[] partes = t[i].split(" {3}");
-            Paint n = new Paint(Paint.ANTI_ALIAS_FLAG);
-            n.setTypeface(i == 0 ? Estilo.semi : Estilo.regular);
-            n.setTextSize(Math.min(15 * dp, passo * 0.4f));
-            n.setColor(i >= t.length - 2 ? Estilo.VERMELHO : Estilo.TEXTO_1);
-            float by = y + passo / 2 + n.getTextSize() * 0.36f;
-            c.drawText(partes[0], cx.left + 22 * dp, by, n);
-            if (partes.length > 1) { // o valor à direita, mais apagado; os ajustes com − e +
-                Paint v = new Paint(n);
-                v.setTypeface(Estilo.regular);
-                v.setColor(Estilo.TEXTO_2);
-                v.setTextAlign(Paint.Align.RIGHT);
-                String val = ajuste ? "−    " + partes[1] + "    +" : partes[1];
-                c.drawText(val, cx.right - 22 * dp, by, v);
-                if (ajuste) meioAjuste[i] = cx.right - 22 * dp - v.measureText(val) / 2; // à esquerda daqui é −
-            }
-        }
-    }
-
-    private void tocarMenu(float x, float y) {
-        RectF cx = caixaMenu();
-        if (!cx.contains(x, y)) {
-            menuAberto = false;
-            invalidate();
-            return;
-        }
-        int i = -1;
-        for (int k = 0; k < itens.length; k++) if (itens[k] != null && itens[k].contains(x, y)) i = k;
-        boolean mais = x > (i >= 0 && meioAjuste[i] > 0 ? meioAjuste[i] : cx.centerX());
-        menuNoControle = false;
-        if (i >= 0) selMenu = i;
-        acionarItem(i, mais);
-    }
-
-    private void acionarItem(int i, boolean mais) {
-        switch (i) {
-            case 0: menuAberto = false; break;
-            case 1: opacidade = Math.max(0.2f, Math.min(1f, opacidade + (mais ? 0.1f : -0.1f))); break;
-            case 2:
-                tamanho = Math.max(0.6f, Math.min(1.5f, tamanho + (mais ? 0.1f : -0.1f)));
-                redesenhar();
-                break;
-            case 3: vibrar = !vibrar; break;
-            case 4: visual = visual >= HUD ? 1 : visual + 1; redesenhar(); break;
-            case 5: estilo = (estilo + 1) % ESTILOS.length; redesenhar(); break;
-            case 6: { // o próximo layout pronto (ou o anterior); do Personalizado vai ao Padrão
-                int n = LAYOUTS.length;
-                aplicarLayout(layoutPronto < 0 ? 0 : (layoutPronto + (mais ? 1 : n - 1)) % n);
-                break;
-            }
-            case 7: menuAberto = false; GameActivity.nativeMenuGraficos(); break; // menu do vitart, dentro do jogo
-            case 8: escondidos = !escondidos; menuAberto = false; break;
-            case 9: comecarEdicao(); break;
-            case 10:
-                for (Controle c : controles) { c.dx = c.dx0; c.dy = c.dy0; c.tam = c.tam0; }
-                layoutPronto = 0;
-                tamanho = 1f;
-                redesenhar();
-                break;
-            case 11: menuAberto = false; saida.voltarAoLancador(); break;
-            case 12: menuAberto = false; saida.sair(); break;
-            default: return;
-        }
-        tique();
-        gravar();
-        invalidate();
-    }
-
-    // ---------------------------------------------------------------- o menu pelo controle
-    boolean menuAberto() { return menuAberto; }
-
-    // o botão Home do controle (ou L3+R3): abre e fecha
-    void alternarMenu() {
-        if (editando) { terminarEdicao(); return; }
-        menuAberto = !menuAberto;
-        if (menuAberto) { selMenu = 0; menuNoControle = true; soltarTudo(); enviar(); }
-        tique();
-        invalidate();
-    }
-
-    // tecla do controle com o menu aberto: cima/baixo andam, esquerda/direita mudam o valor, ✕ escolhe, ○ fecha
     void teclaMenu(int k) {
-        int n = textosMenu().length;
-        menuNoControle = true;
+        if (!menuAberto) return;
+        construirMenu();
+        if (menuItems.isEmpty()) return;
         switch (k) {
-            case KeyEvent.KEYCODE_DPAD_UP: selMenu = (selMenu + n - 1) % n; tique(); break;
-            case KeyEvent.KEYCODE_DPAD_DOWN: selMenu = (selMenu + 1) % n; tique(); break;
-            case KeyEvent.KEYCODE_DPAD_LEFT: case KeyEvent.KEYCODE_BUTTON_L1:
-                if (selMenu >= 1 && selMenu <= 6) acionarItem(selMenu, false);
+            case KeyEvent.KEYCODE_DPAD_UP:
+                menuSel = (menuSel - 1 + menuItems.size()) % menuItems.size();
+                invalidate();
                 break;
-            case KeyEvent.KEYCODE_DPAD_RIGHT: case KeyEvent.KEYCODE_BUTTON_R1:
-                if (selMenu >= 1 && selMenu <= 6) acionarItem(selMenu, true);
+            case KeyEvent.KEYCODE_DPAD_DOWN:
+                menuSel = (menuSel + 1) % menuItems.size();
+                invalidate();
                 break;
-            case KeyEvent.KEYCODE_BUTTON_A: case KeyEvent.KEYCODE_DPAD_CENTER: case KeyEvent.KEYCODE_ENTER:
-            case KeyEvent.KEYCODE_BUTTON_START:
-                acionarItem(selMenu, true);
+            case KeyEvent.KEYCODE_DPAD_LEFT:
+                acionarStepper(menuItems.get(menuSel).id, -1);
                 break;
-            case KeyEvent.KEYCODE_BUTTON_B: case KeyEvent.KEYCODE_ESCAPE: case KeyEvent.KEYCODE_BACK:
-                menuAberto = false; tique(); break;
-            default: return;
+            case KeyEvent.KEYCODE_DPAD_RIGHT:
+                acionarStepper(menuItems.get(menuSel).id, +1);
+                break;
+            case KeyEvent.KEYCODE_BUTTON_A:
+            case KeyEvent.KEYCODE_ENTER:
+            case KeyEvent.KEYCODE_DPAD_CENTER:
+                acionarItem(menuItems.get(menuSel).id);
+                break;
+            case KeyEvent.KEYCODE_BUTTON_B:
+            case KeyEvent.KEYCODE_BACK:
+                menuAberto = false;
+                invalidate();
+                break;
         }
+    }
+
+    int botoes() {
+        return outBotoes;
+    }
+
+    // ---- Assets & Layout ----
+
+    private void carregarAssets() {
+        String[] keys = {
+                "btn_l", "btn_gear", "btn_r", "btn_fire",
+                "dpad_up", "dpad_down", "dpad_left", "dpad_right",
+                "btn_tri", "btn_sq", "btn_cir", "btn_cross",
+                "stick_base", "stick_knob", "btn_select", "btn_start"
+        };
+        for (String k : keys) {
+            try (InputStream is = ctx.getAssets().open(ASSET_DIR + k + ".png")) {
+                Bitmap b = BitmapFactory.decodeStream(is);
+                if (b != null) bmps.put(k, b);
+            } catch (Throwable ignored) {
+                // Graceful fallback if an asset is missing
+            }
+        }
+    }
+
+    private void criarNodos() {
+        nodos.clear();
+        // Top shoulder & gear
+        nodos.add(new Nodo("l1",     Tipo.BTN,          L1,                 GLOW_SILVER, 0, 0,  76,  32, 54, 20, "btn_l"));
+        nodos.add(new Nodo("gear",   Tipo.GEAR,         0,                  GLOW_SILVER, 1, 0,   0,  32, 34, 19, "btn_gear"));
+        nodos.add(new Nodo("r1",     Tipo.BTN,          R1,                 GLOW_SILVER, 2, 0,  76,  32, 54, 20, "btn_r"));
+
+        // Linked D-Pad cluster (left middle)
+        nodos.add(new Nodo("dpad",   Tipo.DPAD_CLUSTER, 0,                  GLOW_DPAD,   0, 1,  86, -24, 62, 62, null));
+
+        // Left analog stick (bottom left)
+        nodos.add(new Nodo("stick",  Tipo.STICK,        0,                  GLOW_RED,    0, 2,  86,  72, 50, 50, null));
+
+        // Ninpo / Fire (upper right)
+        nodos.add(new Nodo("fire",   Tipo.BTN,          TRIANGULO | CIRCULO, GLOW_RED,   2, 1,  66, -68, 29, 29, "btn_fire"));
+
+        // Linked Combat face cluster (right lower)
+        nodos.add(new Nodo("face",   Tipo.FACE_CLUSTER, 0,                  GLOW_RED,    2, 2,  98,  92, 66, 66, null));
+
+        // Select / Start (bottom center)
+        nodos.add(new Nodo("select", Tipo.BTN,          SELECT,             GLOW_SILVER, 1, 2, -48,  28, 36, 16, "btn_select"));
+        nodos.add(new Nodo("start",  Tipo.BTN,          START,              GLOW_SILVER, 1, 2,  48,  28, 36, 16, "btn_start"));
+    }
+
+    private float cx(Nodo n) {
+        if (n.ax == 0) return n.dx * dp;
+        if (n.ax == 1) return W * 0.5f + n.dx * dp;
+        return W - n.dx * dp;
+    }
+
+    private float cy(Nodo n) {
+        if (n.ay == 0) return n.dy * dp;
+        if (n.ay == 1) return H * 0.5f + n.dy * dp;
+        return H - n.dy * dp;
+    }
+
+    private void setCenter(Nodo n, float x, float y) {
+        x = clamp(x, 24 * dp, Math.max(24 * dp, W - 24 * dp));
+        y = clamp(y, 20 * dp, Math.max(20 * dp, H - 20 * dp));
+        if (n.ax == 0) n.dx = x / dp;
+        else if (n.ax == 1) n.dx = (x - W * 0.5f) / dp;
+        else n.dx = (W - x) / dp;
+
+        if (n.ay == 0) n.dy = y / dp;
+        else if (n.ay == 1) n.dy = (y - H * 0.5f) / dp;
+        else n.dy = (H - y) / dp;
+    }
+
+    private float clamp(float v, float lo, float hi) {
+        return Math.max(lo, Math.min(hi, v));
+    }
+
+    // ---- Persistence ----
+
+    private String serializarPosicoes() {
+        StringBuilder sb = new StringBuilder();
+        for (Nodo n : nodos) {
+            if (sb.length() > 0) sb.append(';');
+            sb.append(n.id).append(',').append(n.dx).append(',').append(n.dy);
+        }
+        return sb.toString();
+    }
+
+    private void restaurarPosicoes(String data) {
+        if (data == null || data.isEmpty()) return;
+        String[] parts = data.split(";");
+        for (String p : parts) {
+            String[] kv = p.split(",");
+            if (kv.length != 3) continue;
+            for (Nodo n : nodos) {
+                if (n.id.equals(kv[0])) {
+                    try {
+                        n.dx = Float.parseFloat(kv[1]);
+                        n.dy = Float.parseFloat(kv[2]);
+                    } catch (NumberFormatException ignored) {}
+                }
+            }
+        }
+    }
+
+    private void carregarPrefs() {
+        opacidade = clamp(prefs.getFloat("opacidade", 0.85f), 0.25f, 1.0f);
+        escala = clamp(prefs.getFloat("escala", 1.0f), 0.60f, 1.50f);
+        dpadGap = clamp(prefs.getFloat("dpadGap", 1.0f), 0.70f, 1.60f);
+        faceGap = clamp(prefs.getFloat("faceGap", 1.0f), 0.70f, 1.60f);
+        camSens = clamp(prefs.getFloat("camSens", 1.35f), 0.50f, 2.50f);
+        vibrar = prefs.getBoolean("vibrar", true);
+        escondidos = prefs.getBoolean("escondidos", false);
+        restaurarPosicoes(prefs.getString("posicoes", null));
+    }
+
+    private void salvarPrefs() {
+        prefs.edit()
+                .putFloat("opacidade", opacidade)
+                .putFloat("escala", escala)
+                .putFloat("dpadGap", dpadGap)
+                .putFloat("faceGap", faceGap)
+                .putFloat("camSens", camSens)
+                .putBoolean("vibrar", vibrar)
+                .putBoolean("escondidos", escondidos)
+                .putString("posicoes", serializarPosicoes())
+                .apply();
+    }
+
+    private void resetarPadroes() {
+        undoStack.push(serializarPosicoes());
+        for (Nodo n : nodos) {
+            n.dx = n.dx0;
+            n.dy = n.dy0;
+        }
+        opacidade = 0.85f;
+        escala = 1.00f;
+        dpadGap = 1.00f;
+        faceGap = 1.00f;
+        camSens = 1.35f;
+        salvarPrefs();
         invalidate();
     }
 
-    private void tique() {
-        if (!vibrar || vibrador == null) return;
-        if (Build.VERSION.SDK_INT >= 29) vibrador.vibrate(VibrationEffect.createPredefined(VibrationEffect.EFFECT_TICK));
-        else vibrador.vibrate(VibrationEffect.createOneShot(12, 90));
-    }
+    // ---- Drawing ----
 
-    // ---------------------------------------------------------------- toque
-    private Controle arrastado;
-    private float arrastoX, arrastoY;
-    // modo de mudar posições: os botões Voltar (termina e volta ao menu) e Desfazer (as posições de antes de entrar)
-    private final RectF btVoltar = new RectF(), btDesfazer = new RectF();
-    private float[] antesDeEditar;
-    private float topoLivre = -1; // o último valor mandado ao aviso de troféu
-    private boolean previa;          // aberta pelo lançador só para arrumar os controles: mostra o botão de voltar
-    private final RectF btLancador = new RectF();
-
-    // a prévia abre direto no modo de arrumar: arrasta os botões e o painel do meio muda o resto, sem passar pelo ≡
-    void previa(boolean p) {
-        previa = p;
-        if (p) comecarEdicao();
-        invalidate();
-    }
-
-    // painel da prévia: as linhas de ajuste (os mesmos itens do menu: 1 opacidade, 2 tamanho, 3 vibração, 4 visual,
-    // 5 direcional) e os botões Desfazer / Posições originais
-    private final RectF[] pvLinhas = new RectF[7];
-    private final float[] pvMeio = new float[7];
-    private final RectF pvCaixa = new RectF(), btOriginais = new RectF();
-    private static final int[] PV_ITENS = {6, 1, 2, 4, 5, 3};
-
-    // Menu de gráficos do vitart aberto: o toque dentro do painel escolhe o item (nome) ou muda o valor (setas, metade
-    // esquerda/direita da coluna do valor); fora do painel os botões seguem valendo.
-    private boolean tocarPainelGraficos(float x, float y) {
-        float[] r = GameActivity.nativeMenuRetangulo();
-        int[] g = GameActivity.menuGeometria;
-        if (r == null || g == null || getWidth() == 0 || getHeight() == 0) return false;
-        float px = r[0] * getWidth(), py = r[1] * getHeight(), pw = r[2] * getWidth(), ph = r[3] * getHeight();
-        if (x < px || x >= px + pw || y < py || y >= py + ph) return false;
-        float lx = (x - px) * g[0] / pw, ly = (y - py) * g[1] / ph;
-        int item = (int) Math.floor((ly - g[2]) / (float) g[3]);
-        if (item < 0 || item >= g[4]) return true; // título, descrição ou aviso: o toque é do painel e não faz nada
-        int acao = lx < g[5] ? 0 : (lx < (g[5] + g[6]) / 2f ? -1 : 1);
-        tique();
-        GameActivity.nativeMenuToque(item, acao);
-        return true;
+    @Override
+    protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+        super.onSizeChanged(w, h, oldw, oldh);
+        W = w;
+        H = h;
     }
 
     @Override
-    public boolean onTouchEvent(MotionEvent ev) {
-        int acao = ev.getActionMasked(), i = ev.getActionIndex();
-        // toque no aviso de troféu (no alto, no centro): abre a descrição e o toque é dele
-        if ((acao == MotionEvent.ACTION_DOWN || acao == MotionEvent.ACTION_POINTER_DOWN)
-                && GameActivity.tocarTrofeu(ev.getX(i), ev.getY(i))) return true;
-        if (autoEscondidos && acao == MotionEvent.ACTION_DOWN) {
-            autoEscondidos = false;
-            invalidate();
+    protected void onDraw(Canvas c) {
+        if (W <= 0 || H <= 0) return;
+
+        // Preview background (used when launched from settings)
+        if (previa && fundoPrevia != null && !fundoPrevia.isRecycled()) {
+            tmpRect.set(0, 0, W, H);
+            c.drawBitmap(fundoPrevia, null, tmpRect, null);
+        } else if (previa) {
+            c.drawColor(0xFF101318);
         }
+
+        // Draw subtle right-half camera anchor indicator while actively dragging camera
+        if (camActive && !editando && !menuAberto) {
+            pGlow.setShader(new RadialGradient(
+                    camAnchorX, camAnchorY, 46 * dp,
+                    new int[]{0x44FFFFFF, 0x11FFFFFF, 0x00FFFFFF},
+                    new float[]{0f, 0.5f, 1f}, Shader.TileMode.CLAMP));
+            c.drawCircle(camAnchorX, camAnchorY, 46 * dp, pGlow);
+            pGlow.setShader(null);
+            pStroke.setStyle(Paint.Style.STROKE);
+            pStroke.setStrokeWidth(1.5f * dp);
+            pStroke.setColor(0x66FFFFFF);
+            c.drawCircle(camCurX, camCurY, 16 * dp, pStroke);
+        }
+
+        // Draw controls
+        if (!escondidos || editando || menuAberto || previa) {
+            int alpha = Math.round((editando ? Math.max(opacidade, 0.85f) : opacidade) * 255f);
+            pBmp.setAlpha(alpha);
+            for (Nodo n : nodos) {
+                if (controleFisico && !editando && !menuAberto && !previa && n.tipo != Tipo.GEAR) {
+                    continue;
+                }
+                desenharNodo(c, n, alpha);
+            }
+            pBmp.setAlpha(255);
+        } else {
+            // Always keep gear visible so user can bring controls back
+            for (Nodo n : nodos) {
+                if (n.tipo == Tipo.GEAR) {
+                    desenharNodo(c, n, Math.round(Math.max(0.55f, opacidade) * 255f));
+                }
+            }
+        }
+
+        // Edit mode banner & outlines
+        if (editando) {
+            desenharBannerEdicao(c);
+        }
+
+        // Gear settings menu
         if (menuAberto) {
-            if (acao == MotionEvent.ACTION_DOWN) tocarMenu(ev.getX(), ev.getY());
+            desenharMenu(c);
+        }
+    }
+
+    private void desenharNodo(Canvas c, Nodo n, int alpha) {
+        float x = cx(n);
+        float y = cy(n);
+
+        if (editando) {
+            float r = (n.tipo == Tipo.DPAD_CLUSTER || n.tipo == Tipo.FACE_CLUSTER || n.tipo == Tipo.STICK)
+                    ? n.w0 * dp * escala * (n.tipo == Tipo.DPAD_CLUSTER ? Math.max(1f, dpadGap)
+                        : n.tipo == Tipo.FACE_CLUSTER ? Math.max(1f, faceGap) : 1f)
+                    : Math.max(n.w0, n.h0) * dp * escala * 1.1f;
+            pStroke.setStyle(Paint.Style.STROKE);
+            pStroke.setStrokeWidth(1.5f * dp);
+            pStroke.setColor(editNodo == n ? 0xFFFFCA28 : 0x88FFFFFF);
+            if (n.tipo == Tipo.BTN || n.tipo == Tipo.GEAR) {
+                float hw = n.w0 * dp * escala * 1.08f;
+                float hh = n.h0 * dp * escala * 1.12f;
+                tmpRect.set(x - hw, y - hh, x + hw, y + hh);
+                c.drawRoundRect(tmpRect, 12 * dp, 12 * dp, pStroke);
+            } else {
+                c.drawCircle(x, y, r, pStroke);
+            }
+        }
+
+        switch (n.tipo) {
+            case BTN:
+            case GEAR: {
+                float s = n.pressed ? 0.93f : 1.0f;
+                float hw = n.w0 * dp * escala * s;
+                float hh = n.h0 * dp * escala * s;
+                if (n.pressed) {
+                    desenharGlow(c, x, y, Math.max(hw, hh) * 1.65f, n.glowColor, 0.72f);
+                }
+                desenharImagem(c, n.assetKey, x, y, hw, hh, alpha, n.pressed);
+                break;
+            }
+            case DPAD_CLUSTER: {
+                float step = 31f * dp * escala * dpadGap;
+                float aw = 22f * dp * escala; // arrow half-size (major axis)
+                float ah = 27f * dp * escala; // arrow half-size (pointed axis)
+
+                // Up (bit 1)
+                boolean pUp = (n.dpadMask & 1) != 0;
+                if (pUp) desenharGlow(c, x, y - step, 38 * dp * escala, GLOW_DPAD, 0.72f);
+                desenharImagem(c, "dpad_up", x, y - step, aw * (pUp ? 0.92f : 1f), ah * (pUp ? 0.92f : 1f), alpha, pUp);
+
+                // Down (bit 4)
+                boolean pDown = (n.dpadMask & 4) != 0;
+                if (pDown) desenharGlow(c, x, y + step, 38 * dp * escala, GLOW_DPAD, 0.72f);
+                desenharImagem(c, "dpad_down", x, y + step, aw * (pDown ? 0.92f : 1f), ah * (pDown ? 0.92f : 1f), alpha, pDown);
+
+                // Left (bit 8)
+                boolean pLeft = (n.dpadMask & 8) != 0;
+                if (pLeft) desenharGlow(c, x - step, y, 38 * dp * escala, GLOW_DPAD, 0.72f);
+                desenharImagem(c, "dpad_left", x - step, y, ah * (pLeft ? 0.92f : 1f), aw * (pLeft ? 0.92f : 1f), alpha, pLeft);
+
+                // Right (bit 2)
+                boolean pRight = (n.dpadMask & 2) != 0;
+                if (pRight) desenharGlow(c, x + step, y, 38 * dp * escala, GLOW_DPAD, 0.72f);
+                desenharImagem(c, "dpad_right", x + step, y, ah * (pRight ? 0.92f : 1f), aw * (pRight ? 0.92f : 1f), alpha, pRight);
+                break;
+            }
+            case FACE_CLUSTER: {
+                float step = 38f * dp * escala * faceGap;
+                float r = 27f * dp * escala;
+
+                // Top: Red Sword = TRIANGULO (bit 1)
+                boolean pTri = (n.faceMask & 1) != 0;
+                if (pTri) desenharGlow(c, x, y - step, r * 1.9f, GLOW_RED, 0.80f);
+                desenharImagem(c, "btn_tri", x, y - step, r * (pTri ? 0.92f : 1f), r * (pTri ? 0.92f : 1f), alpha, pTri);
+
+                // Left: Blue Katana = QUADRADO (bit 8)
+                boolean pSq = (n.faceMask & 8) != 0;
+                if (pSq) desenharGlow(c, x - step, y, r * 1.9f, GLOW_BLUE, 0.80f);
+                desenharImagem(c, "btn_sq", x - step, y, r * (pSq ? 0.92f : 1f), r * (pSq ? 0.92f : 1f), alpha, pSq);
+
+                // Right: Gold Shuriken = CIRCULO (bit 2)
+                boolean pCir = (n.faceMask & 2) != 0;
+                if (pCir) desenharGlow(c, x + step, y, r * 1.9f, GLOW_GOLD, 0.80f);
+                desenharImagem(c, "btn_cir", x + step, y, r * (pCir ? 0.92f : 1f), r * (pCir ? 0.92f : 1f), alpha, pCir);
+
+                // Bottom: Green Ninja = CRUZ (bit 4)
+                boolean pCr = (n.faceMask & 4) != 0;
+                if (pCr) desenharGlow(c, x, y + step, r * 1.9f, GLOW_GREEN, 0.80f);
+                desenharImagem(c, "btn_cross", x, y + step, r * (pCr ? 0.92f : 1f), r * (pCr ? 0.92f : 1f), alpha, pCr);
+                break;
+            }
+            case STICK: {
+                float rBase = n.w0 * dp * escala;
+                float rKnob = rBase * 0.56f;
+                float travel = rBase * 0.52f;
+                float kxPx = x + n.kx * travel;
+                float kyPx = y + n.ky * travel;
+                if (n.pressed) {
+                    desenharGlow(c, kxPx, kyPx, rKnob * 1.85f, GLOW_RED, 0.65f);
+                }
+                desenharImagem(c, "stick_base", x, y, rBase, rBase, alpha, false);
+                desenharImagem(c, "stick_knob", kxPx, kyPx,
+                        rKnob * (n.pressed ? 1.04f : 1f),
+                        rKnob * (n.pressed ? 1.04f : 1f), alpha, n.pressed);
+                break;
+            }
+        }
+    }
+
+    private void desenharGlow(Canvas c, float x, float y, float radius, int color, float intensity) {
+        int aCenter = Math.round(clamp(intensity, 0f, 1f) * 210f);
+        int aMid = Math.round(aCenter * 0.45f);
+        int rgb = color & 0x00FFFFFF;
+        pGlow.setShader(new RadialGradient(
+                x, y, radius,
+                new int[]{(aCenter << 24) | rgb, (aMid << 24) | rgb, rgb},
+                new float[]{0f, 0.52f, 1f},
+                Shader.TileMode.CLAMP));
+        c.drawCircle(x, y, radius, pGlow);
+        pGlow.setShader(null);
+    }
+
+    private void desenharImagem(Canvas c, String key, float x, float y, float hw, float hh, int alpha, boolean boost) {
+        Bitmap b = bmps.get(key);
+        if (b == null || b.isRecycled()) {
+            // Simple fallback circle if PNG is missing
+            pCard.setColor((alpha << 24) | 0x22262E);
+            tmpRect.set(x - hw, y - hh, x + hw, y + hh);
+            c.drawRoundRect(tmpRect, Math.min(hw, hh), Math.min(hw, hh), pCard);
+            pStroke.setStyle(Paint.Style.STROKE);
+            pStroke.setStrokeWidth(1.5f * dp);
+            pStroke.setColor((alpha << 24) | 0xCCCCCC);
+            c.drawRoundRect(tmpRect, Math.min(hw, hh), Math.min(hw, hh), pStroke);
+            return;
+        }
+        // Preserve aspect ratio within box
+        float bw = b.getWidth();
+        float bh = b.getHeight();
+        float maxW = hw * 2f;
+        float maxH = hh * 2f;
+        float fit = Math.min(maxW / bw, maxH / bh);
+        float dw = bw * fit * 0.5f;
+        float dh = bh * fit * 0.5f;
+        tmpRect.set(x - dw, y - dh, x + dw, y + dh);
+        pBmp.setAlpha(boost ? Math.min(255, alpha + 45) : alpha);
+        c.drawBitmap(b, null, tmpRect, pBmp);
+    }
+
+    // ---- Edit Banner (Metallic Glass Ninja Theme) ----
+
+    private void desenharBannerEdicao(Canvas c) {
+        float bw = Math.min(W * 0.92f, 540 * dp);
+        float bh = 48 * dp;
+        float bx = (W - bw) * 0.5f;
+        float by = 12 * dp;
+
+        tmpRect.set(bx, by, bx + bw, by + bh);
+        desenharPainelMetalico(c, tmpRect, 24 * dp, true);
+
+        pText.setColor(0xFFF4F6FA);
+        pText.setTextSize(13 * dp);
+        pText.setTextAlign(Paint.Align.LEFT);
+        c.drawText("وضع التعديل · اسحب الأزرار", bx + 18 * dp, by + 29 * dp, pText);
+
+        float btnH = 31 * dp;
+        float btnY = by + (bh - btnH) * 0.5f;
+
+        bannerDone.set(bx + bw - 76 * dp, btnY, bx + bw - 10 * dp, btnY + btnH);
+        bannerUndo.set(bannerDone.left - 68 * dp, btnY, bannerDone.left - 6 * dp, btnY + btnH);
+        bannerReset.set(bannerUndo.left - 80 * dp, btnY, bannerUndo.left - 6 * dp, btnY + btnH);
+
+        desenharPillMetalico(c, bannerDone, "حفظ", 0xFF7D191E, 0xFFFF5252, 0xFFFFFFFF);
+        desenharPillMetalico(c, bannerUndo, "تراجع", 0xFF1D222B, 0xFF6B778C, undoStack.isEmpty() ? 0x66FFFFFF : 0xFFEAEFF7);
+        desenharPillMetalico(c, bannerReset, "افتراضي", 0xFF1D222B, 0xFF6B778C, 0xFFEAEFF7);
+    }
+
+    private void desenharPainelMetalico(Canvas c, RectF r, float corner, boolean redGlowTop) {
+        // Subtle outer drop glow
+        if (redGlowTop) {
+            pGlow.setShader(new RadialGradient(
+                    r.centerX(), r.top + 18 * dp, r.width() * 0.55f,
+                    new int[]{0x44FF2E2E, 0x14FF2E2E, 0x00FF2E2E},
+                    new float[]{0f, 0.45f, 1f}, Shader.TileMode.CLAMP));
+            c.drawRoundRect(new RectF(r.left - 8 * dp, r.top - 6 * dp, r.right + 8 * dp, r.bottom + 8 * dp),
+                    corner + 6 * dp, corner + 6 * dp, pGlow);
+            pGlow.setShader(null);
+        }
+
+        // Deep obsidian glass body gradient
+        pCard.setShader(new android.graphics.LinearGradient(
+                0, r.top, 0, r.bottom,
+                new int[]{0xF2202631, 0xF511141B, 0xFA0A0C10},
+                new float[]{0f, 0.35f, 1f}, Shader.TileMode.CLAMP));
+        c.drawRoundRect(r, corner, corner, pCard);
+        pCard.setShader(null);
+
+        // Top glass sheen highlight
+        RectF sheen = new RectF(r.left + 2 * dp, r.top + 2 * dp, r.right - 2 * dp, r.top + Math.min(r.height() * 0.32f, 52 * dp));
+        pCard.setShader(new android.graphics.LinearGradient(
+                0, sheen.top, 0, sheen.bottom,
+                new int[]{0x28FFFFFF, 0x00FFFFFF},
+                new float[]{0f, 1f}, Shader.TileMode.CLAMP));
+        c.drawRoundRect(sheen, Math.max(4 * dp, corner - 2 * dp), Math.max(4 * dp, corner - 2 * dp), pCard);
+        pCard.setShader(null);
+
+        // Outer chrome metallic bezel
+        pStroke.setStyle(Paint.Style.STROKE);
+        pStroke.setStrokeWidth(1.9f * dp);
+        pStroke.setShader(new android.graphics.LinearGradient(
+                r.left, r.top, r.right, r.bottom,
+                new int[]{0xFFD8E0EC, 0xFF5D6778, 0xFFAEB8C9, 0xFF434A57},
+                new float[]{0f, 0.35f, 0.7f, 1f}, Shader.TileMode.CLAMP));
+        c.drawRoundRect(r, corner, corner, pStroke);
+        pStroke.setShader(null);
+
+        // Inner hairline accent rim
+        RectF inner = new RectF(r.left + 2.8f * dp, r.top + 2.8f * dp, r.right - 2.8f * dp, r.bottom - 2.8f * dp);
+        pStroke.setStrokeWidth(0.9f * dp);
+        pStroke.setColor(redGlowTop ? 0x55FF3B3B : 0x33FFFFFF);
+        c.drawRoundRect(inner, Math.max(4 * dp, corner - 2.5f * dp), Math.max(4 * dp, corner - 2.5f * dp), pStroke);
+    }
+
+    private void desenharPillMetalico(Canvas c, RectF r, String txt, int bgTop, int rimColor, int fg) {
+        int bgBot = Color.argb(
+                Color.alpha(bgTop),
+                Math.max(0, Color.red(bgTop) - 18),
+                Math.max(0, Color.green(bgTop) - 18),
+                Math.max(0, Color.blue(bgTop) - 18));
+        pBtn.setShader(new android.graphics.LinearGradient(
+                0, r.top, 0, r.bottom,
+                new int[]{bgTop, bgBot}, null, Shader.TileMode.CLAMP));
+        c.drawRoundRect(r, r.height() * 0.5f, r.height() * 0.5f, pBtn);
+        pBtn.setShader(null);
+
+        pStroke.setStyle(Paint.Style.STROKE);
+        pStroke.setStrokeWidth(1.1f * dp);
+        pStroke.setColor(rimColor);
+        c.drawRoundRect(r, r.height() * 0.5f, r.height() * 0.5f, pStroke);
+
+        pBtnTxt.setColor(fg);
+        pBtnTxt.setTextSize(12 * dp);
+        pBtnTxt.setTextAlign(Paint.Align.CENTER);
+        c.drawText(txt, r.centerX(), r.centerY() + 4.2f * dp, pBtnTxt);
+    }
+
+    // ---- Gear Menu (Luxury Metallic Glass Theme matching buttons) ----
+
+    private void construirMenu() {
+        menuItems.clear();
+        menuItems.add(new MenuItem(M_CONTINUE,  "متابعة اللعب", null, false, false));
+        menuItems.add(new MenuItem(M_EDIT,      "تعديل مواضع الأزرار", null, false, false));
+        menuItems.add(new MenuItem(M_OPACITY,   "الشفافية", Math.round(opacidade * 100) + "%", true, false));
+        menuItems.add(new MenuItem(M_SCALE,     "حجم الأزرار", Math.round(escala * 100) + "%", true, false));
+        menuItems.add(new MenuItem(M_DPAD_GAP,  "تباعد الأسهم", Math.round(dpadGap * 100) + "%", true, false));
+        menuItems.add(new MenuItem(M_FACE_GAP,  "تباعد أزرار القتال", Math.round(faceGap * 100) + "%", true, false));
+        menuItems.add(new MenuItem(M_CAM_SENS,  "حساسية الكاميرا", String.format(java.util.Locale.US, "%.1fx", camSens), true, false));
+        menuItems.add(new MenuItem(M_VIBRATE,   "الاهتزاز", vibrar ? "مفعّل" : "معطّل", false, false));
+        menuItems.add(new MenuItem(M_HIDE,      escondidos ? "إظهار الأزرار" : "إخفاء الأزرار", null, false, false));
+        menuItems.add(new MenuItem(M_GRAPHICS,  "إعدادات الرسوميات", null, false, false));
+        menuItems.add(new MenuItem(M_RESET,     "استعادة الافتراضي", null, false, false));
+        menuItems.add(new MenuItem(M_LAUNCHER,  "العودة إلى اللانشر", null, false, true));
+        menuItems.add(new MenuItem(M_QUIT,      "إغلاق اللعبة", null, false, true));
+    }
+
+    private void desenharMenu(Canvas c) {
+        construirMenu();
+        pDim.setColor(0xB805070B);
+        c.drawRect(0, 0, W, H, pDim);
+
+        float mw = Math.min(W * 0.86f, 390 * dp);
+        float rowH = Math.min(35 * dp, (H - 86 * dp) / menuItems.size());
+        float headH = 54 * dp;
+        float mh = headH + menuItems.size() * rowH + 16 * dp;
+        float mx = (W - mw) * 0.5f;
+        float my = (H - mh) * 0.5f;
+        menuBox.set(mx, my, mx + mw, my + mh);
+
+        desenharPainelMetalico(c, menuBox, 22 * dp, true);
+
+        // Header gear emblem + title + crimson separator line
+        Bitmap gearBmp = bmps.get("btn_gear");
+        float titleCenterY = my + 28 * dp;
+        if (gearBmp != null && !gearBmp.isRecycled()) {
+            RectF gr = new RectF(mx + 18 * dp, my + 12 * dp, mx + 64 * dp, my + 40 * dp);
+            pBmp.setAlpha(255);
+            c.drawBitmap(gearBmp, null, gr, pBmp);
+        }
+
+        // Small crimson triangular accent corners (matching L/R buttons)
+        pCard.setColor(0xFFFF2E2E);
+        c.drawCircle(menuBox.right - 22 * dp, titleCenterY, 3.2f * dp, pCard);
+        pStroke.setStyle(Paint.Style.STROKE);
+        pStroke.setStrokeWidth(1.0f * dp);
+        pStroke.setColor(0x66FFFFFF);
+        c.drawCircle(menuBox.right - 22 * dp, titleCenterY, 6.2f * dp, pStroke);
+
+        pText.setColor(0xFFF6F8FC);
+        pText.setTextSize(15.5f * dp);
+        pText.setTextAlign(Paint.Align.CENTER);
+        c.drawText("إعدادات التحكم", menuBox.centerX(), titleCenterY + 5 * dp, pText);
+
+        // Glowing crimson divider under header
+        float divY = my + headH - 6 * dp;
+        pStroke.setStrokeWidth(1.3f * dp);
+        pStroke.setShader(new android.graphics.LinearGradient(
+                mx + 18 * dp, divY, mx + mw - 18 * dp, divY,
+                new int[]{0x00FF2E2E, 0xCCFF3B3B, 0xFFD0D8E4, 0xCCFF3B3B, 0x00FF2E2E},
+                new float[]{0f, 0.25f, 0.5f, 0.75f, 1f}, Shader.TileMode.CLAMP));
+        c.drawLine(mx + 18 * dp, divY, mx + mw - 18 * dp, divY, pStroke);
+        pStroke.setShader(null);
+
+        float y = my + headH;
+        for (int i = 0; i < menuItems.size(); i++) {
+            MenuItem it = menuItems.get(i);
+            it.rect.set(mx + 12 * dp, y, mx + mw - 12 * dp, y + rowH - 3 * dp);
+
+            // Subtle row container (metallic pill feel)
+            boolean sel = (i == menuSel);
+            if (it.id == M_CONTINUE) {
+                desenharPillMetalico(c, it.rect, "", sel ? 0xFF8C1C22 : 0xFF5A161A, 0xFFFF4A4A, 0xFFFFFFFF);
+            } else if (sel) {
+                pBtn.setShader(new android.graphics.LinearGradient(
+                        it.rect.left, 0, it.rect.right, 0,
+                        new int[]{0x38FF3B3B, 0x223B4352, 0x38FF3B3B},
+                        null, Shader.TileMode.CLAMP));
+                c.drawRoundRect(it.rect, 11 * dp, 11 * dp, pBtn);
+                pBtn.setShader(null);
+                pStroke.setStyle(Paint.Style.STROKE);
+                pStroke.setStrokeWidth(1.0f * dp);
+                pStroke.setColor(0x99FF5252);
+                c.drawRoundRect(it.rect, 11 * dp, 11 * dp, pStroke);
+            } else if (i % 2 == 1) {
+                pBtn.setColor(0x16FFFFFF);
+                c.drawRoundRect(it.rect, 10 * dp, 10 * dp, pBtn);
+            }
+
+            // Section divider lines (subtle silver)
+            if (it.id == M_OPACITY || it.id == M_VIBRATE || it.id == M_LAUNCHER) {
+                pStroke.setStyle(Paint.Style.STROKE);
+                pStroke.setStrokeWidth(0.7f * dp);
+                pStroke.setColor(0x28FFFFFF);
+                c.drawLine(mx + 22 * dp, y - 1.5f * dp, mx + mw - 22 * dp, y - 1.5f * dp, pStroke);
+            }
+
+            if (it.hasStepper) {
+                float bw = 30 * dp;
+                float bh = Math.max(21 * dp, rowH - 9 * dp);
+                float by = it.rect.centerY() - bh * 0.5f;
+                it.plusRect.set(it.rect.right - bw - 5 * dp, by, it.rect.right - 5 * dp, by + bh);
+                it.minusRect.set(it.plusRect.left - bw - 50 * dp, by, it.plusRect.left - 50 * dp, by + bh);
+
+                int accent = 0xFF7D899E;
+                if (it.id == M_DPAD_GAP) accent = 0xFFFF4A4A;
+                else if (it.id == M_FACE_GAP) accent = 0xFFFFCA28;
+
+                desenharPillMetalico(c, it.minusRect, "−", 0xFF232833, accent, 0xFFFFFFFF);
+                desenharPillMetalico(c, it.plusRect, "+", 0xFF232833, accent, 0xFFFFFFFF);
+
+                pSub.setColor(0xFFF0F4FA);
+                pSub.setTextSize(12.2f * dp);
+                pSub.setTextAlign(Paint.Align.CENTER);
+                c.drawText(it.value, (it.minusRect.right + it.plusRect.left) * 0.5f, it.rect.centerY() + 4.2f * dp, pSub);
+            } else if (it.value != null) {
+                pSub.setColor(it.id == M_VIBRATE && vibrar ? 0xFF3EF09A : 0xFFB0BACB);
+                pSub.setTextSize(12.2f * dp);
+                pSub.setTextAlign(Paint.Align.RIGHT);
+                c.drawText(it.value, it.rect.right - 14 * dp, it.rect.centerY() + 4.2f * dp, pSub);
+            }
+
+            // Left label
+            pText.setColor(it.danger ? 0xFFFF6E6E : (it.id == M_CONTINUE ? 0xFFFFFFFF : 0xFFECEFF6));
+            pText.setTextSize(12.8f * dp);
+            pText.setTextAlign(Paint.Align.LEFT);
+            c.drawText(it.label, it.rect.left + 14 * dp, it.rect.centerY() + 4.2f * dp, pText);
+
+            y += rowH;
+        }
+    }
+
+    private void acionarStepper(int id, int dir) {
+        switch (id) {
+            case M_OPACITY:
+                opacidade = clamp(opacidade + dir * 0.05f, 0.25f, 1.0f);
+                break;
+            case M_SCALE:
+                escala = clamp(escala + dir * 0.05f, 0.60f, 1.50f);
+                break;
+            case M_DPAD_GAP:
+                dpadGap = clamp(dpadGap + dir * 0.05f, 0.70f, 1.60f);
+                break;
+            case M_FACE_GAP:
+                faceGap = clamp(faceGap + dir * 0.05f, 0.70f, 1.60f);
+                break;
+            case M_CAM_SENS:
+                camSens = clamp(camSens + dir * 0.1f, 0.50f, 2.50f);
+                break;
+        }
+        salvarPrefs();
+        invalidate();
+    }
+
+    private void acionarItem(int id) {
+        switch (id) {
+            case M_CONTINUE:
+                menuAberto = false;
+                break;
+            case M_EDIT:
+                menuAberto = false;
+                editando = true;
+                break;
+            case M_VIBRATE:
+                vibrar = !vibrar;
+                salvarPrefs();
+                break;
+            case M_HIDE:
+                escondidos = !escondidos;
+                salvarPrefs();
+                break;
+            case M_GRAPHICS:
+                menuAberto = false;
+                GameActivity.nativeMenuGraficos();
+                break;
+            case M_RESET:
+                resetarPadroes();
+                break;
+            case M_LAUNCHER:
+                menuAberto = false;
+                saida.voltarAoLancador();
+                break;
+            case M_QUIT:
+                menuAberto = false;
+                saida.sair();
+                break;
+            default:
+                break;
+        }
+        invalidate();
+    }
+
+    // ---- Touch Handling ----
+
+    @Override
+    public boolean onTouchEvent(MotionEvent e) {
+        int action = e.getActionMasked();
+        int idx = e.getActionIndex();
+        int pid = e.getPointerId(idx);
+
+        // 1) Gear menu interaction
+        if (menuAberto) {
+            if (action == MotionEvent.ACTION_DOWN) {
+                float tx = e.getX(idx), ty = e.getY(idx);
+                if (!menuBox.contains(tx, ty)) {
+                    menuAberto = false;
+                    invalidate();
+                    return true;
+                }
+                for (int i = 0; i < menuItems.size(); i++) {
+                    MenuItem it = menuItems.get(i);
+                    if (it.hasStepper) {
+                        if (hitRect(it.minusRect, tx, ty, 6 * dp)) {
+                            menuSel = i;
+                            acionarStepper(it.id, -1);
+                            return true;
+                        }
+                        if (hitRect(it.plusRect, tx, ty, 6 * dp)) {
+                            menuSel = i;
+                            acionarStepper(it.id, +1);
+                            return true;
+                        }
+                    } else if (it.rect.contains(tx, ty)) {
+                        menuSel = i;
+                        acionarItem(it.id);
+                        return true;
+                    }
+                }
+            }
             return true;
         }
-        if ((acao == MotionEvent.ACTION_DOWN || acao == MotionEvent.ACTION_POINTER_DOWN) && tocarPainelGraficos(ev.getX(i), ev.getY(i)))
-            return true;
-        if (acao == MotionEvent.ACTION_DOWN && !editando && !previa && btLancador.contains(ev.getX(), ev.getY())) {
-            tique();
-            saida.voltarAoLancador(); // o botão diz "Voltar ao lançador": sair() fechava o app inteiro
-            return true;
+
+        // 2) Edit mode drag interaction
+        if (editando) {
+            return handleEditTouch(e, action, idx, pid);
         }
-        if (editando) return editar(ev);
-        switch (acao) {
+
+        // 3) Normal gameplay multi-touch + invisible right-half camera stick
+        switch (action) {
             case MotionEvent.ACTION_DOWN:
-            case MotionEvent.ACTION_POINTER_DOWN:
-                apertar(ev.getPointerId(i), ev.getX(i), ev.getY(i));
-                break;
-            case MotionEvent.ACTION_MOVE:
-                for (int k = 0; k < ev.getPointerCount(); k++) mover(ev.getPointerId(k), ev.getX(k), ev.getY(k));
-                break;
+            case MotionEvent.ACTION_POINTER_DOWN: {
+                float tx = e.getX(idx), ty = e.getY(idx);
+                // Gear button always checked first
+                Nodo hit = findNodoAt(tx, ty);
+                if (hit != null && hit.tipo == Tipo.GEAR) {
+                    hit.pressed = true;
+                    dedos.put(pid, new Dedo(pid, false, tx, ty, hit));
+                    tocarVibracao(14);
+                    invalidate();
+                    return true;
+                }
+                if (hit != null && !escondidos && !controleFisico) {
+                    Dedo d = new Dedo(pid, false, tx, ty, hit);
+                    dedos.put(pid, d);
+                    atualizarDedo(d, tx, ty, true);
+                    enviarSaida();
+                    invalidate();
+                    return true;
+                }
+                // Empty area on RIGHT HALF -> invisible camera analog stick
+                if (tx >= W * 0.5f && !camActive && !previa) {
+                    camActive = true;
+                    camAnchorX = tx;
+                    camAnchorY = ty;
+                    camCurX = tx;
+                    camCurY = ty;
+                    dedos.put(pid, new Dedo(pid, true, tx, ty, null));
+                    enviarSaida();
+                    invalidate();
+                    return true;
+                }
+                // Otherwise pass touch to Vita front screen (game menus)
+                saida.toque(true, clamp(tx / Math.max(1f, W), 0f, 1f), clamp(ty / Math.max(1f, H), 0f, 1f));
+                return true;
+            }
+            case MotionEvent.ACTION_MOVE: {
+                boolean changed = false;
+                for (int i = 0; i < e.getPointerCount(); i++) {
+                    int id = e.getPointerId(i);
+                    Dedo d = dedos.get(id);
+                    if (d == null) continue;
+                    float tx = e.getX(i), ty = e.getY(i);
+                    if (d.isCam) {
+                        atualizarCamera(tx, ty);
+                        changed = true;
+                    } else if (d.nodo != null) {
+                        atualizarDedo(d, tx, ty, false);
+                        changed = true;
+                    }
+                }
+                if (changed) {
+                    enviarSaida();
+                    invalidate();
+                } else {
+                    float tx = e.getX(0), ty = e.getY(0);
+                    saida.toque(true, clamp(tx / Math.max(1f, W), 0f, 1f), clamp(ty / Math.max(1f, H), 0f, 1f));
+                }
+                return true;
+            }
             case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_POINTER_UP:
-                soltar(ev.getPointerId(i));
-                break;
-            case MotionEvent.ACTION_CANCEL:
-                soltarTudo();
-                break;
+            case MotionEvent.ACTION_CANCEL: {
+                if (action == MotionEvent.ACTION_CANCEL) {
+                    soltarTudo();
+                    invalidate();
+                    return true;
+                }
+                Dedo d = dedos.remove(pid);
+                if (d != null) {
+                    if (d.isCam) {
+                        camActive = false;
+                        outRx = 128;
+                        outRy = 128;
+                    } else if (d.nodo != null) {
+                        if (d.nodo.tipo == Tipo.GEAR) {
+                            d.nodo.pressed = false;
+                            menuAberto = true;
+                            menuSel = 0;
+                        } else {
+                            soltarNodo(d.nodo);
+                        }
+                    }
+                    enviarSaida();
+                    invalidate();
+                    return true;
+                }
+                saida.toque(false, clamp(e.getX(idx) / Math.max(1f, W), 0f, 1f), clamp(e.getY(idx) / Math.max(1f, H), 0f, 1f));
+                return true;
+            }
         }
-        enviar();
-        invalidate();
         return true;
     }
 
-    private void apertar(int id, float x, float y) {
-        for (int k = controles.size() - 1; k >= 0; k--) {
-            Controle c = controles.get(k);
-            if (c.tipo != Tipo.MENU && !visiveis()) continue;
-            if (!noContexto(c)) continue;
-            if (c.dedo >= 0 || !c.dentro(x, y)) continue;
-            if (c.tipo == Tipo.MENU) {
-                menuAberto = true;
-                tique();
-                return;
-            }
-            c.dedo = id;
-            if (c.tipo == Tipo.DIRECIONAL && estilo == 1) { c.fx = x; c.fy = y; } // flutuante: nasce sob o dedo
-            if (c.tipo == Tipo.BOTAO) c.ondaT = android.os.SystemClock.uptimeMillis();
-            if (c.tipo == Tipo.ANALOGICO) { // dois toques rápidos no analógico = L3/R3
-                long agora = System.currentTimeMillis();
-                if (agora - c.ultimoToque < 280) c.apertado = true;
-                c.ultimoToque = agora;
-            }
-            mover(id, x, y);
-            tique();
-            return;
+    private boolean handleEditTouch(MotionEvent e, int action, int idx, int pid) {
+        float tx = e.getX(idx), ty = e.getY(idx);
+        switch (action) {
+            case MotionEvent.ACTION_DOWN:
+                if (bannerDone.contains(tx, ty)) {
+                    editando = false;
+                    editNodo = null;
+                    salvarPrefs();
+                    invalidate();
+                    return true;
+                }
+                if (bannerUndo.contains(tx, ty)) {
+                    if (!undoStack.isEmpty()) {
+                        restaurarPosicoes(undoStack.pop());
+                        salvarPrefs();
+                        invalidate();
+                    }
+                    return true;
+                }
+                if (bannerReset.contains(tx, ty)) {
+                    resetarPadroes();
+                    return true;
+                }
+                editNodo = findNodoAt(tx, ty);
+                if (editNodo != null) {
+                    undoStack.push(serializarPosicoes());
+                    editPointerId = pid;
+                    editOffX = tx - cx(editNodo);
+                    editOffY = ty - cy(editNodo);
+                    invalidate();
+                }
+                return true;
+            case MotionEvent.ACTION_MOVE:
+                if (editNodo != null && pid == editPointerId) {
+                    setCenter(editNodo, tx - editOffX, ty - editOffY);
+                    invalidate();
+                }
+                return true;
+            case MotionEvent.ACTION_UP:
+            case MotionEvent.ACTION_CANCEL:
+                if (editNodo != null) {
+                    salvarPrefs();
+                }
+                editNodo = null;
+                editPointerId = -1;
+                invalidate();
+                return true;
         }
-        // direcional flutuante: um toque livre na metade esquerda (abaixo do alto da tela) faz o analógico nascer ali
-        if (estilo == 1 && visiveis()) {
-            Controle d = null;
-            for (Controle c : controles) if (c.tipo == Tipo.DIRECIONAL && noContexto(c) && c.dedo < 0) d = c;
-            if (d != null && x < getWidth() * 0.5f && y > getHeight() * 0.25f) {
-                d.dedo = id; d.fx = x; d.fy = y;
-                mover(id, x, y);
-                tique();
-                return;
-            }
-        }
-        if (dedoTela < 0) { // painel de toque do Vita
-            dedoTela = id;
-            toqueTela(true, x, y);
-        }
+        return true;
     }
 
-    private void mover(int id, float x, float y) {
-        if (id == dedoTela) {
-            toqueTela(true, x, y);
-            return;
-        }
-        for (Controle c : controles) {
-            if (c.dedo != id) continue;
-            float dx = x - c.cx(), dy = y - c.cy();
-            switch (c.tipo) {
-                case ANALOGICO: {
-                    float alc = c.raio() * 0.55f;
-                    float nx = dx / alc, ny = dy / alc, m = (float) Math.hypot(nx, ny);
-                    if (m > 1) { nx /= m; ny /= m; }
-                    c.kx = nx; c.ky = ny;
-                    break;
-                }
-                case DIRECIONAL: {
-                    int b = 0;
-                    float zona = c.raio() * 0.18f;
-                    if (Math.hypot(dx, dy) > zona) {
-                        double a = Math.toDegrees(Math.atan2(dy, dx)); // 0 = direita, 90 = baixo
-                        // oito direções: cada uma com 45 graus, diagonais apertam dois braços
-                        int setor = (int) Math.floor(((a + 360 + 22.5) % 360) / 45);
-                        int[] mapa = {2, 2 | 4, 4, 4 | 8, 8, 8 | 1, 1, 1 | 2};
-                        b = mapa[setor];
-                    }
-                    { // posição do topo do analógico neon (só o desenho; o jogo recebe as oito direções)
-                        float alc = c.raio() * 0.5f, nx = dx / alc, ny = dy / alc, m = (float) Math.hypot(nx, ny);
-                        if (m > 1) { nx /= m; ny /= m; }
-                        c.kx = nx; c.ky = ny;
-                    }
-                    if (b != c.braco && b != 0) tique();
-                    c.braco = b;
-                    break;
-                }
-                case BOTAO: {
-                    // deslizar de um botão para outro aperta o outro (como no controle de verdade)
-                    if (!c.dentro(x, y)) {
-                        Controle outro = botaoEm(x, y);
-                        if (outro != null && outro.dedo < 0) {
-                            c.dedo = -1; c.apertado = false; c.soltouT = android.os.SystemClock.uptimeMillis();
-                            outro.dedo = id; outro.apertado = true; outro.ondaT = android.os.SystemClock.uptimeMillis();
-                            tique();
-                        }
-                    } else c.apertado = true;
-                    break;
-                }
-                default:
-                    c.apertado = true;
-            }
-        }
+    private boolean hitRect(RectF r, float x, float y, float pad) {
+        return x >= r.left - pad && x <= r.right + pad && y >= r.top - pad && y <= r.bottom + pad;
     }
 
-    private Controle botaoEm(float x, float y) {
-        for (Controle c : controles) if (c.tipo == Tipo.BOTAO && noContexto(c) && c.dentro(x, y)) return c;
+    private Nodo findNodoAt(float x, float y) {
+        // Check from top (last drawn) to bottom
+        for (int i = nodos.size() - 1; i >= 0; i--) {
+            Nodo n = nodos.get(i);
+            float nx = cx(n), ny = cy(n);
+            if (n.tipo == Tipo.BTN || n.tipo == Tipo.GEAR) {
+                float hw = n.w0 * dp * escala * 1.25f;
+                float hh = n.h0 * dp * escala * 1.32f;
+                if (x >= nx - hw && x <= nx + hw && y >= ny - hh && y <= ny + hh) {
+                    return n;
+                }
+            } else {
+                float r;
+                if (n.tipo == Tipo.DPAD_CLUSTER) r = (31f * dpadGap + 34f) * dp * escala;
+                else if (n.tipo == Tipo.FACE_CLUSTER) r = (38f * faceGap + 34f) * dp * escala;
+                else r = n.w0 * dp * escala * 1.22f;
+                float dx = x - nx, dy = y - ny;
+                if (dx * dx + dy * dy <= r * r) {
+                    return n;
+                }
+            }
+        }
         return null;
     }
 
-    private void soltar(int id) {
-        if (id == dedoTela) {
-            dedoTela = -1;
-            saida.toque(false, 0, 0);
+    private void atualizarDedo(Dedo d, float tx, float ty, boolean isDown) {
+        Nodo n = d.nodo;
+        float nx = cx(n), ny = cy(n);
+
+        switch (n.tipo) {
+            case BTN:
+                if (isDown && !n.pressed) tocarVibracao(14);
+                n.pressed = true;
+                break;
+            case DPAD_CLUSTER: {
+                int old = n.dpadMask;
+                float dx = tx - nx, dy = ty - ny;
+                float dist = (float) Math.hypot(dx, dy);
+                float dead = 12f * dp * escala;
+                int mask = 0;
+                if (dist > dead) {
+                    // 8-way Vita-style smooth roll (supports diagonals!)
+                    double ang = Math.toDegrees(Math.atan2(dy, dx)); // -180..180
+                    if (ang >= -157.5 && ang < -22.5) mask |= 1;  // UP
+                    if (ang >= 22.5 && ang < 157.5)   mask |= 4;  // DOWN
+                    if (ang >= -67.5 && ang < 67.5)   mask |= 2;  // RIGHT
+                    if (ang >= 112.5 || ang < -112.5) mask |= 8;  // LEFT
+                }
+                n.dpadMask = mask;
+                n.pressed = mask != 0;
+                if (mask != 0 && mask != old && isDown) tocarVibracao(10);
+                break;
+            }
+            case FACE_CLUSTER: {
+                int old = n.faceMask;
+                float step = 38f * dp * escala * faceGap;
+                float hitR = 34f * dp * escala;
+                float hitR2 = hitR * hitR;
+                int mask = 0;
+                if (dist2(tx, ty, nx, ny - step) <= hitR2) mask |= 1; // TRI (Red Sword)
+                if (dist2(tx, ty, nx + step, ny) <= hitR2) mask |= 2; // CIR (Gold Shuriken)
+                if (dist2(tx, ty, nx, ny + step) <= hitR2) mask |= 4; // CROSS (Green Ninja)
+                if (dist2(tx, ty, nx - step, ny) <= hitR2) mask |= 8; // SQ (Blue Katana)
+                n.faceMask = mask;
+                n.pressed = mask != 0;
+                if (mask != 0 && mask != old) tocarVibracao(14);
+                break;
+            }
+            case STICK: {
+                float rBase = n.w0 * dp * escala;
+                float travel = Math.max(1f, rBase * 0.55f);
+                float dx = tx - nx, dy = ty - ny;
+                float dist = (float) Math.hypot(dx, dy);
+                if (dist > travel) {
+                    dx = dx / dist * travel;
+                    dy = dy / dist * travel;
+                }
+                n.kx = clamp(dx / travel, -1f, 1f);
+                n.ky = clamp(dy / travel, -1f, 1f);
+                if (isDown) {
+                    long now = System.currentTimeMillis();
+                    if (now - n.lastTapMs < 260) {
+                        tocarVibracao(18);
+                    }
+                    n.lastTapMs = now;
+                }
+                n.pressed = true;
+                break;
+            }
+            default:
+                break;
         }
-        for (Controle c : controles) {
-            if (c.dedo != id) continue;
-            if (c.apertado && c.tipo == Tipo.BOTAO) c.soltouT = android.os.SystemClock.uptimeMillis();
-            c.dedo = -1;
-            c.apertado = false;
-            c.braco = 0;
-            c.kx = c.ky = 0;
-            c.fx = Float.NaN;
+    }
+
+    private float dist2(float x1, float y1, float x2, float y2) {
+        float dx = x1 - x2, dy = y1 - y2;
+        return dx * dx + dy * dy;
+    }
+
+    private void atualizarCamera(float tx, float ty) {
+        float maxDrag = 72f * dp;
+        float dx = (tx - camAnchorX) * camSens;
+        float dy = (ty - camAnchorY) * camSens;
+        float dist = (float) Math.hypot(dx, dy);
+        if (dist > maxDrag) {
+            dx = dx / dist * maxDrag;
+            dy = dy / dist * maxDrag;
         }
+        camCurX = camAnchorX + dx / Math.max(0.5f, camSens);
+        camCurY = camAnchorY + dy / Math.max(0.5f, camSens);
+        outRx = Math.round(clamp(128f + (dx / maxDrag) * 127f, 0f, 255f));
+        outRy = Math.round(clamp(128f + (dy / maxDrag) * 127f, 0f, 255f));
+    }
+
+    private void soltarNodo(Nodo n) {
+        n.pressed = false;
+        n.dpadMask = 0;
+        n.faceMask = 0;
+        n.kx = 0f;
+        n.ky = 0f;
     }
 
     private void soltarTudo() {
-        for (Controle c : controles) {
-            c.dedo = -1;
-            c.apertado = false;
-            c.braco = 0;
-            c.kx = c.ky = 0;
-            c.fx = Float.NaN;
+        dedos.clear();
+        camActive = false;
+        for (Nodo n : nodos) {
+            soltarNodo(n);
         }
-        if (dedoTela >= 0) saida.toque(false, 0, 0);
-        dedoTela = -1;
-        enviar();
+        outBotoes = 0;
+        outLx = 128;
+        outLy = 128;
+        outRx = 128;
+        outRy = 128;
+        saida.controles(0, 128, 128, 128, 128);
     }
 
-    // dedo na tela, em fração da superfície: o vitart converte para a imagem do jogo pela proporção em uso
-    // (gvk::tela_para_jogo; com faixas pretas ou corte o toque fora da imagem não conta)
-    private void toqueTela(boolean dedo, float x, float y) {
-        float w = Math.max(1, getWidth()), h = Math.max(1, getHeight());
-        saida.toque(dedo, Math.max(0, Math.min(1, x / w)), Math.max(0, Math.min(1, y / h)));
-    }
-
-    private void enviar() {
-        int b = 0, lx = 128, ly = 128, rx = 128, ry = 128;
-        for (Controle c : controles) {
-            if (c.tipo == Tipo.DIRECIONAL) {
-                if ((c.braco & 1) != 0) b |= CIMA;
-                if ((c.braco & 2) != 0) b |= DIREITA;
-                if ((c.braco & 4) != 0) b |= BAIXO;
-                if ((c.braco & 8) != 0) b |= ESQUERDA;
-            } else if (c.tipo == Tipo.ANALOGICO) {
-                int x = Math.round(128 + c.kx * 127), y = Math.round(128 + c.ky * 127);
-                if (c.esquerdo) { lx = x; ly = y; } else { rx = x; ry = y; }
-                if (c.apertado) b |= c.bits;
-            } else if (c.apertado) b |= c.bits;
+    private void enviarSaida() {
+        int b = 0;
+        int lx = 128, ly = 128;
+        for (Nodo n : nodos) {
+            switch (n.tipo) {
+                case BTN:
+                    if (n.pressed) b |= n.bits;
+                    break;
+                case DPAD_CLUSTER:
+                    if ((n.dpadMask & 1) != 0) b |= CIMA;
+                    if ((n.dpadMask & 2) != 0) b |= DIREITA;
+                    if ((n.dpadMask & 4) != 0) b |= BAIXO;
+                    if ((n.dpadMask & 8) != 0) b |= ESQUERDA;
+                    break;
+                case FACE_CLUSTER:
+                    if ((n.faceMask & 1) != 0) b |= TRIANGULO;
+                    if ((n.faceMask & 2) != 0) b |= CIRCULO;
+                    if ((n.faceMask & 4) != 0) b |= CRUZ;
+                    if ((n.faceMask & 8) != 0) b |= QUADRADO;
+                    break;
+                case STICK:
+                    lx = Math.round(clamp(128f + n.kx * 127f, 0f, 255f));
+                    ly = Math.round(clamp(128f + n.ky * 127f, 0f, 255f));
+                    break;
+                default:
+                    break;
+            }
         }
-        botoes = b;
-        saida.controles(b, lx, ly, rx, ry);
+        outBotoes = b;
+        outLx = lx;
+        outLy = ly;
+        saida.controles(outBotoes, outLx, outLy, outRx, outRy);
     }
 
-    // modo de mudar posições: arrasta pelo centro, a posição fica em dp a partir da âncora do controle
-    private boolean editar(MotionEvent ev) {
-        float x = ev.getX(), y = ev.getY();
-        switch (ev.getActionMasked()) {
-            case MotionEvent.ACTION_DOWN:
-                arrastado = null;
-                if (btVoltar.contains(x, y)) { terminarEdicao(); return true; }
-                if (btDesfazer.contains(x, y)) { desfazerEdicao(); return true; }
-                for (int k = controles.size() - 1; k >= 0; k--) {
-                    Controle c = controles.get(k);
-                    if (previa && soDaSelecao(c)) continue;
-                    if (c.dentro(x, y)) { arrastado = c; break; }
-                }
-                if (previa && arrastado == null) { tocarPrevia(x, y); return true; }
-                if (arrastado != null && arrastado.tipo == Tipo.MENU && !previa) {
-                    editando = false;
-                    arrastado = null;
-                    gravar();
-                    tique();
-                } else if (arrastado != null) {
-                    arrastoX = x - arrastado.cx0();
-                    arrastoY = y - arrastado.cy0();
-                }
-                break;
-            case MotionEvent.ACTION_MOVE:
-                if (arrastado != null) {
-                    float cx = x - arrastoX, cy = y - arrastoY;
-                    Controle c = arrastado;
-                    c.dx = (c.ax == 0 ? cx : c.ax == 1 ? cx - getWidth() / 2f : getWidth() - cx) / dp;
-                    c.dy = (c.ay == 0 ? cy : getHeight() - cy) / dp;
-                }
-                break;
-            case MotionEvent.ACTION_UP:
-                if (arrastado != null && java.util.Arrays.asList(LAYOUT_IDS).contains(arrastado.id)) layoutPronto = -1;
-                arrastado = null;
-                gravar();
-                break;
-        }
-        invalidate();
-        return true;
+    private void tocarVibracao(int ms) {
+        if (!vibrar || vibrator == null || !vibrator.hasVibrator()) return;
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                vibrator.vibrate(VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE));
+            } else {
+                vibrator.vibrate(ms);
+            }
+        } catch (Throwable ignored) {}
     }
-
-    int botoes() { return botoes; }
 }
