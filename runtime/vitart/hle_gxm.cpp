@@ -2292,16 +2292,18 @@ static void vk_draw_impl(Context &c, uint32_t prim, uint32_t itype, uint32_t ida
                     t.target_addr, t.mip_count, t.lod_bias, r, g, bl, a);
                 ts += b;
             }
-            float f0[4]={}, f1[4]={};
-            if (d.frag_mem && d.frag_mem_size >= 16)
-                std::memcpy(f0, d.frag_mem, 16);
+            uint32_t u0[20]={}, u1[4]={};
+            if (d.frag_mem && d.frag_mem_size >= 80)
+                std::memcpy(u0, d.frag_mem, 80);
             if (d.frag_mem && d.frag_mem_size >= 8208)
-                std::memcpy(f1, (const uint8_t*)d.frag_mem + 8192, 16);
-            logf("dbg fp %08x hb=%d b=%08x df=%u dw=%d cull=%u sten=%d fm=%u f0=(%.2f,%.2f,%.2f,%.2f) f1=(%.2f,%.2f,%.2f,%.2f)%s",
-                 dbg, (int)d.has_blend, d.blend, d.depth_func,
-                 (int)d.depth_write, d.cull, (int)d.stencil,
-                 d.frag_mem_size, f0[0], f0[1], f0[2], f0[3],
-                 f1[0], f1[1], f1[2], f1[3], ts.c_str());
+                std::memcpy(u1, (const uint8_t*)d.frag_mem + 8192, 16);
+            logf("dbg fp %08x hb=%d b=%08x fm=%u t=%s",
+                 dbg, (int)d.has_blend, d.blend, d.frag_mem_size, ts.c_str());
+            logf("  f0[0..9]=%08x %08x %08x %08x %08x %08x %08x %08x %08x %08x",
+                 u0[0],u0[1],u0[2],u0[3],u0[4],u0[5],u0[6],u0[7],u0[8],u0[9]);
+            logf("  f0[10..19]=%08x %08x %08x %08x %08x %08x %08x %08x %08x %08x",
+                 u0[10],u0[11],u0[12],u0[13],u0[14],u0[15],u0[16],u0[17],u0[18],u0[19]);
+            logf("  f1[0..3]=%08x %08x %08x %08x", u1[0],u1[1],u1[2],u1[3]);
         }
     }
     // Dois lados com profundidade diferente no verso (sombras do SFxT: frente "menor ou igual", verso "maior ou
