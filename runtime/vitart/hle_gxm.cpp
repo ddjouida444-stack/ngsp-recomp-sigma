@@ -1858,18 +1858,30 @@ static void vk_draw_impl(Context &c, uint32_t prim, uint32_t itype, uint32_t ida
     if (c.funiform && fsize) d.frag_uniforms = ptr<uint8_t>(c.funiform), d.frag_uniforms_size = fsize;
     std::vector<uint8_t> vmem_buf, fmem_buf;
     auto pack_ub = [&](uint32_t def_addr, uint32_t def_sz, const uint32_t *ubs, std::vector<uint8_t> &out) -> bool {
+        auto copy_safe = [&](uint32_t addr, uint8_t *dst, uint32_t sz, const char *tag) {
+            uint32_t rs = 0, rsz = 0;
+            if (!addr || !region_of(addr, &rs, &rsz, nullptr) || addr < rs) {
+                static int nl = 0;
+                if (addr && nl++ < 10) logf("ngsp bad_ub %s=%08x", tag, addr);
+                return;
+            }
+            const uint32_t av = (uint32_t)std::min<uint64_t>(sz, (uint64_t)rs + rsz - addr);
+            std::memcpy(dst, ptr<uint8_t>(addr), av);
+        };
         uint32_t max_i = 0;
         for (uint32_t i = 1; i < 16; i++) if (ubs[i]) max_i = i;
         if (!max_i && (!ubs[0] || def_sz)) return false;
         const uint32_t base0 = 8192u;
-        const uint32_t tail_sz = (max_i && ubs[max_i] && ptr<uint8_t>(ubs[max_i] + 32767u)) ? 32768u : 8192u;
+        uint32_t rs = 0, rsz = 0;
+        const uint32_t tail_sz = (max_i && ubs[max_i] && region_of(ubs[max_i], &rs, &rsz, nullptr) &&
+                                  (uint64_t)ubs[max_i] + 32768u <= (uint64_t)rs + rsz) ? 32768u : 8192u;
         out.assign(base0 + (max_i ? (max_i - 1) * 8192u + tail_sz : 0), 0);
-        if (def_addr && def_sz) std::memcpy(out.data(), ptr<uint8_t>(def_addr), std::min<uint32_t>(def_sz, 8192u));
-        else if (ubs[0]) if (const uint8_t *p = ptr<uint8_t>(ubs[0])) std::memcpy(out.data(), p, 8192u);
+        if (def_addr && def_sz) copy_safe(def_addr, out.data(), std::min<uint32_t>(def_sz, 8192u), "def");
+        else if (ubs[0]) copy_safe(ubs[0], out.data(), 8192u, "u0");
         for (uint32_t i = 1; i <= max_i; i++) {
             if (!ubs[i]) continue;
             const uint32_t sz = (i == max_i) ? tail_sz : 8192u;
-            if (const uint8_t *p = ptr<uint8_t>(ubs[i])) std::memcpy(out.data() + base0 + (i - 1) * 8192u, p, sz);
+            copy_safe(ubs[i], out.data() + base0 + (i - 1) * 8192u, sz, "ui");
         }
         return true;
     };
@@ -3631,7 +3643,6 @@ VT_HLE(sceGxmSetPrecomputedVertexState) {
     }
     ret(ctx, SCE_OK);
 }
-// Host-side texture descriptor snapshots: avoids overflowing guest 0x80-byte precomputed state.
 struct PfTexState {
     uint8_t desc[16][16] = {};
     bool valid[16] = {};
