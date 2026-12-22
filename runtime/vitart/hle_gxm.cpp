@@ -1929,6 +1929,11 @@ static void vk_draw_impl(Context &c, uint32_t prim, uint32_t itype, uint32_t ida
     }
     if (pack_ub(c.vuniform, vsize, c.vub, vmem_buf)) d.vert_mem = vmem_buf.data(), d.vert_mem_size = (uint32_t)vmem_buf.size();
     if (pack_ub(c.funiform, fsize, c.fub, fmem_buf)) d.frag_mem = fmem_buf.data(), d.frag_mem_size = (uint32_t)fmem_buf.size();
+    if (fp->program == 0x81a93aa4u && d.frag_mem && d.frag_mem_size >= 80) {
+        uint16_t *h = (uint16_t *)fmem_buf.data();
+        const uint16_t half_05 = 0x3800u; // 0.5 in FP16
+        for (int k : {36, 37, 38}) if ((h[k] & 0x7FFFu) > half_05 && (h[k] & 0x8000u) == 0) h[k] = half_05;
+    }
     d.vs = vs->data(), d.vs_size = (uint32_t)vs->size() * 4;
     d.fs = fs->data(), d.fs_size = (uint32_t)fs->size() * 4;
     const PbrProgInfo &pinfo_f = pbr_prog(fp->program);
