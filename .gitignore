@@ -1,0 +1,36 @@
+# compilação
+build/
+dist/
+__pycache__/
+*.o
+.gradle/
+android/.gradle/
+android/app/build/
+android/build/
+android/local.properties
+android/app/src/main/jniLibs/
+*.apk
+*.so
+*.orig
+*.log
+runtime/vitart/present/*.spv
+
+# assinatura do APK (a chave e as senhas nunca vão para o repositório)
+*.jks
+*.keystore
+android/assinatura.properties
+
+# capturas e rascunhos da pasta (podem mostrar o jogo)
+/*.png
+/*.jpg
+
+# arquivos do jogo (nunca vão para o repositório)
+*.pkg
+*.psarc
+*.vpk
+*.rif
+work.bin
+*.eaf
+games/**/*.bin
+research_notes/
+reports/

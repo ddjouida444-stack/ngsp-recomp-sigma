@@ -1,0 +1,166 @@
+// Renderizadores dos desenhos do GXM (Vulkan em gxm_vk.cpp, Direct3D 11 em gxm_d3d11.cpp).
+//
+// Recebe cada desenho já resolvido (SPIR-V traduzido pelo vitarecomp.usse, atributos em vec4 float,
+// índices de triângulos, uniforms, texturas RGBA8 ou referência a outro alvo) e desenha no alvo
+// identificado pelo endereço da superfície de cor do guest, como no hardware: um alvo desenhado no
+// quadro pode ser lido depois como textura pelo mesmo endereço.
+//
+// Contrato do SPIR-V (ver vitarecomp/usse/translate.py): vértice com atributos em location k e uniforms
+// em set 0 (binding 0 = default uniform buffer, 1 = memória do vldst); fragmento com texturas em set 1
+// (binding = recurso do sampler) e uniforms em set 2. A variante PBR do fragmento (vitarecomp/usse/pbr.py,
+// docs/pbr.md) usa também o set 3 (normal map e ORM) e o set 4 (parâmetros por desenho).
+#pragma once
+#include <string>
+#include <cstdint>
+#include <vector>
+
+namespace gvk {
+
+struct Texture {
+    uint32_t binding = 0;
+    uint32_t target_addr = 0; // != 0: usa o alvo desenhado neste endereço
+    bool depth = false;       // target_addr é uma superfície de profundidade (lida como float em .r)
+    uint32_t width = 1, height = 1;
+    const uint8_t *rgba = nullptr; // width*height*4 (cubo: 6 faces seguidas)
+    bool cube = false;             // textura cúbica do GXM (tipo 2/7)
+    uint64_t key = 0;              // != 0: identifica o conteúdo (evita o hash dos pixels a cada desenho)
+    // != 0: textura que troca de conteúdo no mesmo endereço (o vídeo, um quadro por quadro): a mesma imagem da GPU é
+    // reaproveitada e o conteúdo novo é enviado por cima, em vez de uma imagem nova a cada quadro
+    uint64_t slot = 0;
+    // Amostragem pedida pelo jogo (palavra 0 do SceGxmTexture): SceGxmTextureFilter (0 ponto, 1 linear)
+    // e SceGxmTextureAddrMode de u e v.
+    uint8_t mag = 1, min = 1, addr_u = 0, addr_v = 0;
+    // Mipmaps: o jogo declara níveis (mip_count > 0) e o filtro entre eles; os níveis são gerados
+    // aqui a partir do nível 0. lod_bias é o campo cru de 6 bits ((v - 31) / 8).
+    uint8_t mip_count = 0, mip_filter = 0, lod_bias = 31;
+};
+
+// Estado de stencil de uma face (valores do GXM já decodificados; mesma ordem do Vulkan).
+struct Stencil {
+    uint8_t func = 7;                   // SceGxmStencilFunc >> 25 (7 = sempre)
+    uint8_t fail = 0, zfail = 0, zpass = 0; // SceGxmStencilOp (0 = manter)
+    uint8_t cmask = 0xFF, wmask = 0xFF, ref = 0;
+};
+
+// Floats do buffer de parâmetros do PBR (PARAM_FLOATS em vitarecomp/usse/pbr.py).
+constexpr uint32_t kPbrParamFloats = 56;
+
+// Vértices crus (sem conversão na CPU): streams do jogo e atributos com o formato do GXM
+// (SceGxmAttributeFormat: 0 U8, 1 S8, 2 U16, 3 S16, 4 U8N, 5 S8N, 6 U16N, 7 S16N, 8 F16, 9 F32).
+struct VertexStream {
+    const uint8_t *data = nullptr;
+    uint32_t stride = 0, size = 0;
+};
+struct VertexAttr {
+    uint32_t location = 0, stream = 0, offset = 0, fmt = 9, comps = 4;
+};
+struct Draw {
+    uint32_t prim = 0, cull = 0;
+    uint32_t fs_cube_mask = 0; // bindings que o fragmento amostra como cubo
+    bool video = false; // amostra textura linear com passo (tipo 6): o vídeo Bink
+    uint8_t face = 0;        // 0 os dois lados; 1 só a frente; 2 só o verso (profundidade diferente por lado)
+    bool frag_enable = true;
+    uint32_t clip_mode = 0, clip[4] = {};
+    bool has_blend = false;
+    uint32_t blend = 0;     // SceGxmBlendInfo
+    uint32_t depth_func = 7; // SceGxmDepthFunc (mesma ordem do VkCompareOp)
+    bool depth_write = false;
+    bool stencil = false;   // a superfície de profundidade tem stencil
+    Stencil front, back;
+    float vps[6] = {};      // x_off, x_escala, y_off, y_escala, z_off, z_escala
+    uint32_t target_addr = 0, target_w = 0, target_h = 0, depth_addr = 0;
+    uint32_t vertex_count = 0, attr_count = 0;
+    const float *attrs = nullptr; // [attr_count][vertex_count][4]
+    // Caminho cru: se raw_attrs não está vazio, attrs é ignorado (locations sem atributo ficam sem binding).
+    std::vector<VertexStream> raw_streams;
+    std::vector<VertexAttr> raw_attrs;
+    const uint32_t *indices = nullptr; // lista de triângulos u32 (replay)
+    // Índices do jogo sem conversão: se index_data != nullptr, indices é ignorado.
+    const void *index_data = nullptr;
+    uint32_t index_size = 4;  // 2 ou 4 bytes
+    int32_t vertex_offset = 0; // somado a cada índice (rebase da faixa de vértices)
+    uint32_t topology = 0;     // 0 lista, 1 faixa, 2 leque
+    uint32_t index_count = 0;
+    const uint8_t *vert_uniforms = nullptr; uint32_t vert_uniforms_size = 0;
+    const uint8_t *frag_uniforms = nullptr; uint32_t frag_uniforms_size = 0;
+    const uint8_t *vert_mem = nullptr; uint32_t vert_mem_size = 0;
+    const uint8_t *frag_mem = nullptr; uint32_t frag_mem_size = 0;
+    const uint32_t *vs = nullptr; uint32_t vs_size = 0; // bytes
+    const uint32_t *fs = nullptr; uint32_t fs_size = 0;
+    std::vector<Texture> textures;
+    bool debug_vs = false; // o vertex shader (de depuração) grava OUTPUT 0..3 após os uniforms
+    // PBR: fs é a variante PBR; pbr_maps = normal map e ORM (binding ignorado; amostragem como a da
+    // difusa). pbr_params[0..15] chega com a inversa de g_Projection (NDC do GXM -> câmera, coluna a
+    // coluna) e sai combinada com o viewport do desenho (pixel -> câmera).
+    bool pbr = false;
+    Texture pbr_maps[2];
+    float pbr_params[kPbrParamFloats] = {};
+    // Inversa de g_Projection do desenho (como pbr_params[0..15]), para o pós-processamento reconstruir a
+    // posição pela profundidade; vale em qualquer desenho 3D, com ou sem PBR.
+    bool view_inv_ok = false;
+    // widescreen nativo: o desenho vai para a área central na largura original (o HUD do Scaleform fica como no Vita
+    // enquanto o cenário 3D ocupa o alvo largo)
+    bool centro_original = false;
+    float view_inv[16] = {};
+
+};
+
+// Barras de vida dos inimigos: centro (x) e base (y) em 0..1 da imagem do jogo, fração da vida.
+struct EnemyBar {
+    float x, y, frac;
+    int num = -1; // número ao lado da barra (-1 = sem)
+};
+// trecho opaco de uma linha do desenho (o resto é transparente e não é copiado)
+struct Span {
+    uint32_t x, y, w;
+};
+struct TrophyBanner; // trophy_banner.h
+
+// Onde o tempo vai, acumulado desde a última chamada (que zera): CPU em ns, GPU por timestamps.
+struct Stats {
+    uint64_t wait_ns = 0;   // esperando a fence do quadro anterior
+    uint64_t gpu_ns = 0;    // duração na GPU dos command buffers de desenho concluídos
+    uint64_t alloc_ns = 0;  // criação de imagens (texturas, cópias de alvo)
+    uint64_t pipe_ns = 0;   // criação de módulos e pipelines
+    uint64_t ring_ns = 0;   // cópias para o anel de upload
+    uint64_t desc_ns = 0;   // alocação e escrita de descritores
+    uint64_t acquire_ns = 0, pfence_ns = 0, qpresent_ns = 0; // dentro da apresentação: pegar imagem, esperar a anterior, entregar
+    uint32_t submits = 0, snapshots = 0, uploads = 0, pipes = 0, draws = 0;
+    uint64_t ring_bytes = 0, reused_bytes = 0; // copiado para o anel; reaproveitado (mesma memória do jogo no mesmo quadro)
+    uint32_t passes = 0, barriers = 0, direct_reads = 0, clears_in_pass = 0; // passadas de render abertas e barreiras de imagem (GPU por blocos: cada uma custa)
+    uint64_t post_gpu_ns = 0, pres_gpu_ns = 0; // GPU: o pós-processamento (dentro de gpu_ns) e o command buffer da apresentação
+    uint64_t pass_px = 0;                      // pixels das passadas abertas (cada uma carrega e grava cor e profundidade)
+};
+
+// Renderizadores: Vulkan (gxm_vk.cpp) e Direct3D 11 (gxm_d3d11.cpp); o vitart chama a fachada gvk::, que repassa
+// ao escolhido (gxm_backend.cpp).
+enum class Backend { vulkan, d3d11 };
+// "vulkan", "d3d11" ou "auto" (Vulkan se houver driver e GPU; senão Direct3D 11, com o WARP do Windows como
+// último recurso). Antes do init.
+void select_backend(const char *name);
+Backend backend();
+const char *backend_name();
+
+// false se o driver não tem descritores para a variante PBR (Mali antigo: 4 conjuntos). Vale depois do init.
+bool pbr_supported();
+
+#include "gxm_api.inc"
+
+// Proporção da imagem na tela (gxm_backend.cpp). Vale do ini ("proporcao") e do menu de opções do jogo.
+//  original: a do jogo (Vita, 960x544), com faixas;
+//  nativas (o jogo desenha mais largo, com mais campo de visão, na luta): a tela do aparelho, 18:9, 19,5:9, 20:9, 21:9;
+//  4:3, esticar (a tela toda) e preencher (a tela toda sem distorcer, cortando): só a apresentação.
+enum { kPropOriginal, kPropTela, kProp18, kProp195, kProp20, kProp21, kProp43, kPropEsticar, kPropPreencher, kPropN };
+// Quanto mais largo o jogo deve desenhar agora (1 = o original) para a proporção escolhida: as nativas só na luta
+// (luta = o contexto que o jogo informa em vt::contexto_controles); nos menus 2D o original, com o toque exato.
+float widen_desejado(bool luta);
+int proporcao();
+void set_proporcao(int p);
+const char *proporcao_nome(int p);
+// O retângulo da imagem na tela (dst: x, y, largura, altura em pixels) e o recorte da imagem do jogo (corte: x0, y0,
+// x1, y1 em fração) para uma tela sw x sh e uma imagem iw x ih. Guarda a área para o toque.
+void area_de_apresentacao(uint32_t sw, uint32_t sh, uint32_t iw, uint32_t ih, int32_t dst[4], float corte[4]);
+// Ponto da tela (0..1 da superfície) para o ponto da imagem do jogo (0..1); false se caiu fora da imagem.
+bool tela_para_jogo(float &nx, float &ny);
+
+} // namespace gvk

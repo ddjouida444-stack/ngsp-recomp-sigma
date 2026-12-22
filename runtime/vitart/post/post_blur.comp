@@ -1,0 +1,86 @@
+#version 450
+// Desfoque separável em meia resolução. p2.w = 0: horizontal (uA -> uB, uC -> uD); 1: vertical (uB -> uA,
+// uD -> uC). Bloom largo, cor do DOF com o passo do DOF, oclusão curta respeitando a profundidade.
+//
+// Cada grupo cobre 64 pixels seguidos na direção do desfoque e carrega a faixa (com as bordas do maior passo)
+// uma vez na memória compartilhada; cada pixel soma dela os mesmos 13 texels, com os mesmos pesos e na mesma
+// ordem de antes (resultado igual). Antes eram 13 leituras de RGBA16F por pixel e por passe, o que prendia a GPU
+// de celular na textura (Mali-G52: ~27 milhões de leituras de 64 bits por quadro em 2x); agora ~1,5.
+// Despacho (gxm_vk.cpp): horizontal (ceil(w/64), h), vertical (w, ceil(h/64)).
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 64, local_size_y = 1) in;
+#include "post_common.glsl"
+
+const int kFaixa = 64;
+const int kBorda = 36; // passo de até 6 texels (6 x 6); acima disso lê direto, como antes
+const int kN = kFaixa + 2 * kBorda;
+shared vec4 sA[kN];
+shared vec4 sC[kN];
+
+void main() {
+    bool vert = pc.p2.w > 0.5;
+    ivec2 hs = ivec2(pc.p3.xy);
+    int lid = int(gl_LocalInvocationID.x);
+    ivec2 dir = vert ? ivec2(0, 1) : ivec2(1, 0);
+    ivec2 base = vert ? ivec2(gl_WorkGroupID.x, gl_WorkGroupID.y * kFaixa) : ivec2(gl_WorkGroupID.x * kFaixa, gl_WorkGroupID.y);
+    ivec2 h = base + dir * lid;
+    float br = max(pc.p3.w, 1.0), dr = max(pc.p4.w, 1.0);
+    // só o que o passe final usa: bloom/oclusão (p11.y) e a cor do DOF/céu (p11.z)
+    bool fazA = pc.p11.y > 0.5, fazC = pc.p11.z > 0.5;
+    bool faixaA = fazA && int(round(6.0 * br)) <= kBorda, faixaC = fazC && int(round(6.0 * dr)) <= kBorda;
+    // a faixa: posição k = base + dir * (k - kBorda), presa à imagem como cada leitura de antes
+    for (int k = lid; k < kN; k += kFaixa) {
+        ivec2 q = clamp(base + dir * (k - kBorda), ivec2(0), hs - 1);
+        if (faixaA) sA[k] = vert ? imageLoad(uB, q) : imageLoad(uA, q);
+        // pelo cache de textura (uDs/uCs são as mesmas imagens amostradas)
+        if (faixaC) sC[k] = vert ? texelFetch(uDs, q, 0) : texelFetch(uCs, q, 0);
+    }
+    barrier();
+    if (h.x >= hs.x || h.y >= hs.y) return;
+    vec3 acc = vec3(0.0), dacc = vec3(0.0);
+    float wsum = 0.0, sky = 0.0;
+    for (int i = -6; i <= 6; i++) {
+        float w = exp(-float(i * i) / 18.0);
+        if (fazA) {
+            int o = int(round(float(i) * br));
+            vec3 s;
+            if (faixaA) s = sA[lid + kBorda + o].rgb;
+            else {
+                ivec2 q = clamp(h + dir * o, ivec2(0), hs - 1);
+                s = vert ? imageLoad(uB, q).rgb : imageLoad(uA, q).rgb;
+            }
+            acc += s * w;
+        }
+        if (fazC) {
+            int o = int(round(float(i) * dr));
+            vec4 sd;
+            if (faixaC) sd = sC[lid + kBorda + o];
+            else {
+                ivec2 qd = clamp(h + dir * o, ivec2(0), hs - 1);
+                sd = vert ? texelFetch(uDs, qd, 0) : texelFetch(uCs, qd, 0);
+            }
+            dacc += sd.rgb * w;
+            sky += sd.a * w;
+        }
+        wsum += w;
+    }
+    float zc = fazA && pc.p0.z > 0.0 ? texelFetch(uDepth, h * 2, 0).r : 0.0;
+    float ao = 0.0, aw = 0.0;
+    for (int i = -2; i <= 2 && fazA && pc.p0.z > 0.0; i++) {
+        ivec2 q = clamp(h + dir * i, ivec2(0), hs - 1);
+        float zq = texelFetch(uDepth, q * 2, 0).r;
+        float w = exp(-float(i * i) / 4.0) * (1.0 / (1.0 + 4000.0 * abs(zq - zc)));
+        float a = faixaA ? sA[lid + kBorda + i].a : (vert ? imageLoad(uB, q).a : imageLoad(uA, q).a);
+        ao += a * w;
+        aw += w;
+    }
+    vec4 o = vec4(acc / wsum, aw > 0.0 ? ao / aw : 1.0);
+    vec4 od = vec4(dacc / wsum, sky / wsum);
+    if (vert) {
+        if (fazA) imageStore(uA, h, o);
+        if (fazC) imageStore(uC, h, od);
+    } else {
+        if (fazA) imageStore(uB, h, o);
+        if (fazC) imageStore(uD, h, od);
+    }
+}

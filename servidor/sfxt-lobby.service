@@ -1,0 +1,17 @@
+[Unit]
+Description=Servidor de partidas do SFxT (salas, busca e repasse UDP)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=sfxt
+ExecStart=/usr/bin/python3 /opt/sfxt-lobby/sfxt_lobby.py --porta 3660
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

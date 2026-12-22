@@ -1,0 +1,79 @@
+#version 450
+// Ampliação adaptativa às bordas (modo "FSR" das opções gráficas): para cada pixel da saída, 16 texels da
+// entrada em volta pesados por um núcleo tipo Lanczos 2 esticado ao longo da borda (a direção vem do
+// gradiente de luminância dos 4 texels centrais) e o resultado preso ao mínimo/máximo desses 4 (sem halo).
+//
+// Escrito para GPU de celular (Mali): os 16 texels ficam em variáveis com nome (laço desenrolado à mão; o vetor
+// t[16] indexado no laço ia para a memória da thread na Mali-G52 e a passada custava ~60 ms em 1600x720) e
+// guardados em precisão média (fp16: metade dos registradores; são valores de 8 bits). As contas (direção, pesos,
+// soma) ficam em fp32: com elas em fp16 a saída diferia em até 9/255 nas bordas; assim, no máximo 2/255 em
+// 0,05% dos canais contra a versão antiga (comparado na GPU, quadros do jogo, tools/fsr_cmp).
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform mediump sampler2D src;
+layout(binding = 1, rgba8) uniform writeonly mediump image2D dst;
+layout(push_constant) uniform P {
+    vec2 in_size;
+    vec2 out_size;
+    float nitidez;
+} pc;
+
+float luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
+
+// Aproximação polinomial do Lanczos 2 em d² (zero em d = 2), lobo negativo controlado por k.
+float nucleo(float d2, float k) {
+    d2 = min(d2, 4.0);
+    float a = 0.25 * d2 - 1.0;
+    float b = k * d2 - 1.0;
+    return a * a * ((25.0 / 16.0) * b * b - (9.0 / 16.0));
+}
+
+void main() {
+    ivec2 o = ivec2(gl_GlobalInvocationID.xy);
+    if (o.x >= int(pc.out_size.x) || o.y >= int(pc.out_size.y)) return;
+    vec2 p = (vec2(o) + 0.5) * pc.in_size / pc.out_size - 0.5; // posição no espaço de texels da entrada
+    ivec2 b = ivec2(floor(p));
+    vec2 f = p - vec2(b);
+    ivec2 mx = ivec2(pc.in_size) - 1;
+    // colunas e linhas já presas à borda (as mesmas do clamp por texel de antes)
+    int x0 = clamp(b.x - 1, 0, mx.x), x1 = clamp(b.x, 0, mx.x), x2 = clamp(b.x + 1, 0, mx.x), x3 = clamp(b.x + 2, 0, mx.x);
+    int y0 = clamp(b.y - 1, 0, mx.y), y1 = clamp(b.y, 0, mx.y), y2 = clamp(b.y + 1, 0, mx.y), y3 = clamp(b.y + 2, 0, mx.y);
+#define T(x, y) texelFetch(src, ivec2(x, y), 0).rgb
+    // tJI = texel da linha J, coluna I (o t[J * 4 + I] de antes)
+    mediump vec3 t00 = T(x0, y0), t01 = T(x1, y0), t02 = T(x2, y0), t03 = T(x3, y0);
+    mediump vec3 t10 = T(x0, y1), t11 = T(x1, y1), t12 = T(x2, y1), t13 = T(x3, y1);
+    mediump vec3 t20 = T(x0, y2), t21 = T(x1, y2), t22 = T(x2, y2), t23 = T(x3, y2);
+    mediump vec3 t30 = T(x0, y3), t31 = T(x1, y3), t32 = T(x2, y3), t33 = T(x3, y3);
+#undef T
+    // gradiente nos 4 centrais (t11, t12, t21, t22) com os vizinhos em cruz, interpolado pela fração
+    float l11 = luma(t11), l12 = luma(t12), l21 = luma(t21), l22 = luma(t22);
+    vec2 g00 = vec2(l12 - luma(t10), l21 - luma(t01));
+    vec2 g10 = vec2(luma(t13) - l11, l22 - luma(t02));
+    vec2 g01 = vec2(l22 - luma(t20), luma(t31) - l11);
+    vec2 g11 = vec2(luma(t23) - l21, luma(t32) - l12);
+    vec2 g = mix(mix(g00, g10, f.x), mix(g01, g11, f.x), f.y);
+    float forca = length(g);
+    vec2 n = forca > 1e-4 ? g / forca : vec2(1.0, 0.0);
+    forca = clamp(forca * 4.0, 0.0, 1.0);
+    float inv_estica = 1.0 / (1.0 + forca * 0.41421356); // ao longo da borda: até √2
+    float k = mix(0.4, 0.5, forca);                       // lobo negativo um pouco maior na borda
+    vec2 nt = vec2(-n.y, n.x) * inv_estica;
+    vec3 soma = vec3(0.0);
+    float peso = 0.0;
+    // d = (I - 1, J - 1) - f; peso pelo núcleo na distância medida ao longo e através da borda
+#define K(I, J, tex)                                                                                                   \
+    {                                                                                                                  \
+        vec2 d = vec2(float(I) - 1.0, float(J) - 1.0) - f;                                                     \
+        float dg = dot(d, n), de = dot(d, nt);                                                                 \
+        float w = nucleo(dg * dg + de * de, k);                                                                \
+        soma += tex * w;                                                                                               \
+        peso += w;                                                                                                     \
+    }
+    K(0, 0, t00) K(1, 0, t01) K(2, 0, t02) K(3, 0, t03)
+    K(0, 1, t10) K(1, 1, t11) K(2, 1, t12) K(3, 1, t13)
+    K(0, 2, t20) K(1, 2, t21) K(2, 2, t22) K(3, 2, t23)
+    K(0, 3, t30) K(1, 3, t31) K(2, 3, t32) K(3, 3, t33)
+#undef K
+    vec3 c = soma / max(peso, 1e-4);
+    vec3 lo = min(min(t11, t12), min(t21, t22)), hi = max(max(t11, t12), max(t21, t22));
+    imageStore(dst, o, vec4(clamp(c, lo, hi), 1.0));
+}

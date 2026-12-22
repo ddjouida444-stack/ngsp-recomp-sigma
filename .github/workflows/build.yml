@@ -1,0 +1,67 @@
+name: Build NGSP APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python and Java 17
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Install Python dependencies
+        run: pip install capstone pycryptodome pyyaml numpy
+
+      - name: Fetch vita-headers and Vita3K NIDs
+        run: |
+          mkdir -p _deps
+          git clone --depth 1 https://github.com/vitasdk/vita-headers.git _deps/vita-headers
+          git clone --depth 1 https://github.com/Vita3K/Vita3K.git _deps/vita3k-src
+
+      - name: Link and Recompile modules to C
+        env:
+          PYTHONPATH: ${{ github.workspace }}/vitarecomp
+          VITA_HEADERS_DB: ${{ github.workspace }}/_deps/vita-headers/db
+          VITA3K_SRC: ${{ github.workspace }}/_deps/vita3k-src
+        run: |
+          mkdir -p build ngsp-dump/gen/eboot ngsp-dump/gen/libc ngsp-dump/gen/libfios2 ngsp-dump/gen/libult
+          python tools/vr.py link ngsp_plan.json -o build/link.json
+          for m in libult libc libfios2 eboot; do
+            python tools/vr.py recomp --link build/link.json --module "$m" -o "ngsp-dump/gen/$m"
+          done
+
+      - name: Build native Android libraries (.so)
+        run: |
+          export ANDROID_NDK=$(ls -d "$ANDROID_HOME/ndk/"* | sort -V | tail -1)
+          python3 tools/gera_present_shaders.py
+          export JOBS=$(nproc)
+          python3 -c 'import glob,re; [open(f,"w").write(re.sub(r"void (arc_81201968t_\w+)\(arc_ctx \*ctx\) \{", r"static void orig_81201968(arc_ctx *ctx); void \1(arc_ctx *ctx){arc_hook_call(ctx,0x81201969u,orig_81201968);} static void orig_81201968(arc_ctx *ctx) {", s)) for f in glob.glob("ngsp-dump/gen/eboot/*.c") if "arc_81201968t_" in (s:=open(f).read())]'
+          python3 -c 'import glob,re; [open(f,"w").write(re.sub(r"void (arc_812022f0t_\w+)\(arc_ctx \*ctx\) \{", r"static void orig_812022f0(arc_ctx *ctx); void \1(arc_ctx *ctx){arc_hook_call(ctx,0x812022f1u,orig_812022f0);} static void orig_812022f0(arc_ctx *ctx) {", s)) for f in glob.glob("ngsp-dump/gen/eboot/*.c") if "arc_812022f0t_" in (s:=open(f).read())]'
+          bash scripts/build-android-runtime.sh
+          bash scripts/build-android-vkshim.sh
+          bash scripts/build-android-pfs.sh
+          bash scripts/build-android-modules.sh
+
+      - name: Build Android APK
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleRelease
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: NGSP-Android-APK
+          path: android/app/build/outputs/apk/release/*.apk

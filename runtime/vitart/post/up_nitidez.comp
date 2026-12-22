@@ -1,0 +1,29 @@
+#version 450
+// Nitidez adaptativa ao contraste depois da ampliação: peso negativo nos 4 vizinhos em cruz, limitado pelo
+// quanto cabe sem estourar o mínimo/máximo locais (região já contrastada recebe pouco, lisa recebe mais).
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0, rgba8) uniform readonly mediump image2D src;
+layout(binding = 1, rgba8) uniform writeonly mediump image2D dst;
+layout(push_constant) uniform P {
+    vec2 in_size;
+    vec2 out_size;
+    float nitidez; // 0..1
+} pc;
+
+void main() {
+    ivec2 o = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 mx = ivec2(pc.out_size) - 1;
+    if (o.x > mx.x || o.y > mx.y) return;
+    mediump vec3 c = imageLoad(src, o).rgb;
+    mediump vec3 n = imageLoad(src, clamp(o + ivec2(0, -1), ivec2(0), mx)).rgb;
+    mediump vec3 s = imageLoad(src, clamp(o + ivec2(0, 1), ivec2(0), mx)).rgb;
+    mediump vec3 w = imageLoad(src, clamp(o + ivec2(-1, 0), ivec2(0), mx)).rgb;
+    mediump vec3 e = imageLoad(src, clamp(o + ivec2(1, 0), ivec2(0), mx)).rgb;
+    vec3 lo = min(c, min(min(n, s), min(w, e))), hi = max(c, max(max(n, s), max(w, e)));
+    // folga até 0 e até 1 em relação ao contraste local
+    vec3 folga = clamp(min(lo, 1.0 - hi) / max(hi, 1e-4), 0.0, 1.0);
+    float a = sqrt(min(folga.r, min(folga.g, folga.b)));
+    float lobo = -a * mix(0.0, 0.2, clamp(pc.nitidez, 0.0, 1.0)); // até -1/5
+    vec3 r = (c + lobo * (n + s + w + e)) / (1.0 + 4.0 * lobo);
+    imageStore(dst, o, vec4(clamp(r, 0.0, 1.0), 1.0));
+}
