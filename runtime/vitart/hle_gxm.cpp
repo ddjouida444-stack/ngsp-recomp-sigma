@@ -2304,25 +2304,6 @@ static void vk_draw_impl(Context &c, uint32_t prim, uint32_t itype, uint32_t ida
                  f1[0], f1[1], f1[2], f1[3], ts.c_str());
         }
     }
-            char b[160];
-            for (const auto &t : d.textures) {
-                uint8_t r = 0, g = 0, bl = 0, a = 0;
-                if (t.rgba && t.width && t.height) {
-                    const size_t off = ((size_t)(t.height / 2) * t.width + (t.width / 2)) * 4;
-                    r = t.rgba[off], g = t.rgba[off + 1], bl = t.rgba[off + 2], a = t.rgba[off + 3];
-                }
-                std::snprintf(b, sizeof b, " t%u(%ux%u,c=%d,rt=%08x,m=%u,b=%u,rgba=%u,%u,%u,%u)",
-                              t.binding, t.width, t.height, (int)t.cube, t.target_addr, t.mip_count, t.lod_bias, r, g, bl, a);
-                ts += b;
-            }
-            float f0[4] = {}, f1[4] = {};
-            if (d.frag_mem && d.frag_mem_size >= 16) std::memcpy(f0, d.frag_mem, 16);
-            if (d.frag_mem && d.frag_mem_size >= 8208) std::memcpy(f1, (const uint8_t *)d.frag_mem + 8192, 16);
-            logf("dbg fp %08x hb=%d b=%08x df=%u dw=%d cull=%u sten=%d fm=%u f0=(%.2f,%.2f,%.2f,%.2f) f1=(%.2f,%.2f,%.2f,%.2f)%s",
-                 dbg, (int)d.has_blend, d.blend, d.depth_func, (int)d.depth_write, d.cull, (int)d.stencil,
-                 d.frag_mem_size, f0[0], f0[1], f0[2], f0[3], f1[0], f1[1], f1[2], f1[3], ts.c_str());
-        }
-    }
     // Dois lados com profundidade diferente no verso (sombras do SFxT: frente "menor ou igual", verso "maior ou
     // igual"): o Vulkan tem uma função só, então a frente e o verso vão em dois desenhos, cada um descartando o outro lado.
     {
