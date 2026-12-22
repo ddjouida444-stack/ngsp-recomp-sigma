@@ -1515,7 +1515,7 @@ static void ultrawide(gvk::Draw &d, uint32_t vprog, uint32_t vuniform, uint32_t 
         if (FILE *lf = std::fopen("hud_proj.log", "a"))
             std::fprintf(lf, "proj %08x %u vert prof %u/%d tf %s:%s%c", vprog, d.vertex_count, d.depth_func, (int)d.depth_write,
                          [&] {
-                             static char b[160];
+                             static char b[220];
                              b[0] = 0;
                              if (vi.transforms >= 0 && (uint32_t)vi.transforms + 16 <= words) {
                                  const float *t = ptr<float>(vuniform) + vi.transforms;
@@ -2286,10 +2286,19 @@ static void vk_draw_impl(Context &c, uint32_t prim, uint32_t itype, uint32_t ida
                     size_t o = ((size_t)(t.height/2)*t.width + t.width/2)*4;
                     r=t.rgba[o]; g=t.rgba[o+1]; bl=t.rgba[o+2]; a=t.rgba[o+3];
                 }
+                uint32_t w4[4] = {};
+                uint32_t bi = t.binding;
+                if (bi < 16 && c.textures[bi]) {
+                    const void *src = c.tex_snap[bi]
+                        ? (const void *)c.tex_data[bi]
+                        : (const void *)ptr<uint32_t>(c.textures[bi]);
+                    std::memcpy(w4, src, 16);
+                }
+                const auto inf = gxmtex::describe(w4);
                 std::snprintf(b, sizeof b,
-                    " t%u(%ux%u,c=%d,rt=%08x,m=%u,b=%u,rgba=%u,%u,%u,%u)",
-                    t.binding, t.width, t.height, (int)t.cube,
-                    t.target_addr, t.mip_count, t.lod_bias, r, g, bl, a);
+                    " t%u(%ux%u,ty=%u,fmt=%08x,sw=%u,d=%08x,rgba=%u,%u,%u,%u)",
+                    bi, t.width, t.height, inf.type, inf.base,
+                    inf.swizzle, inf.data, r, g, bl, a);
                 ts += b;
             }
             uint32_t u0[20]={}, u1[4]={};
