@@ -358,7 +358,7 @@ bool decode(const uint8_t *guest, const Info &t, std::vector<uint8_t> &rgba) {
         };
         auto dec_ab = [&](uint64_t w64, int a[4], int b[4]) {
             if (pvrt2) {
-                if ((w64 >> 32) & 1) {
+                if ((w64 >> 63) & 1) {
                     a[0] = (int)((w64 >> 42) & 31) * 255 / 31;
                     a[1] = (int)((w64 >> 37) & 31) * 255 / 31;
                     a[2] = (int)((w64 >> 33) & 15) * 17;
