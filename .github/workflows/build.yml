@@ -9,8 +9,21 @@ jobs:
   build-apk:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
+      - name: Checkout public repository
         uses: actions/checkout@v4
+
+      - name: Fetch ngsp_bins from private repository
+        uses: actions/checkout@v4
+        with:
+          repository: ddjouida777-sudo/Ninga-gaiden
+          token: ${{ secrets.OLD_REPO_TOKEN }}
+          sparse-checkout: ngsp_bins
+          path: temp_private
+
+      - name: Move ngsp_bins to workspace
+        run: |
+          mv temp_private/ngsp_bins ./ngsp_bins
+          rm -rf temp_private
 
       - name: Set up Python and Java 17
         uses: actions/setup-python@v5
@@ -60,8 +73,16 @@ jobs:
           chmod +x gradlew
           ./gradlew assembleRelease
 
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
+      - name: Upload APK to Private Repo Release
+        uses: softprops/action-gh-release@v2
         with:
-          name: NGSP-Android-APK
-          path: android/app/build/outputs/apk/release/*.apk
+          repository: ddjouida777-sudo/Ninga-gaiden
+          token: ${{ secrets.OLD_REPO_TOKEN }}
+          tag_name: latest-build
+          name: Latest NGSP Android Build
+          files: android/app/build/outputs/apk/release/*.apk
+          make_latest: true
+
+      - name: Clean up sensitive binaries from runner
+        if: always()
+        run: rm -rf ngsp_bins ngsp-dump build android/app/build
