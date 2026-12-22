@@ -3653,6 +3653,11 @@ VT_HLE(sceGxmPrecomputedFragmentStateSetAllTextures) {
     if (mem) wr32(mem + 64, arg(ctx, 1));
     ret(ctx, SCE_OK);
 }
+VT_HLE(sceGxmPrecomputedFragmentStateSetDefaultUniformBuffer) {
+    const uint32_t mem = rd32(arg(ctx, 0) + 4);
+    if (mem) wr32(mem + 68, arg(ctx, 1));
+    ret(ctx, SCE_OK);
+}
 VT_HLE(sceGxmSetPrecomputedFragmentState) {
     const uint32_t st = arg(ctx, 1);
     if (st) {
@@ -3660,10 +3665,14 @@ VT_HLE(sceGxmSetPrecomputedFragmentState) {
             c->fprog = rd32(st);
             const uint32_t mem = rd32(st + 4);
             if (mem) {
-                if (rd32(mem)) c->funiform = rd32(mem);
+                if (rd32(mem + 68)) c->funiform = rd32(mem + 68);
+                else if (rd32(mem)) c->funiform = rd32(mem);
                 const uint32_t tex = rd32(mem + 64);
                 if (tex) {
-                    for (int i = 0; i < 16; i++) c->textures[i] = tex + i * 16;
+                    for (int i = 0; i < 16; i++) {
+                        c->textures[i] = tex + i * 16;
+                        c->tex_snap[i] = false;
+                    }
                 }
             }
         }
