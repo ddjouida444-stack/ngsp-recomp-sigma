@@ -1515,7 +1515,7 @@ static void ultrawide(gvk::Draw &d, uint32_t vprog, uint32_t vuniform, uint32_t 
         if (FILE *lf = std::fopen("hud_proj.log", "a"))
             std::fprintf(lf, "proj %08x %u vert prof %u/%d tf %s:%s%c", vprog, d.vertex_count, d.depth_func, (int)d.depth_write,
                          [&] {
-                             static char b[160];
+                             static char b[220];
                              b[0] = 0;
                              if (vi.transforms >= 0 && (uint32_t)vi.transforms + 16 <= words) {
                                  const float *t = ptr<float>(vuniform) + vi.transforms;
@@ -2286,22 +2286,33 @@ static void vk_draw_impl(Context &c, uint32_t prim, uint32_t itype, uint32_t ida
                     size_t o = ((size_t)(t.height/2)*t.width + t.width/2)*4;
                     r=t.rgba[o]; g=t.rgba[o+1]; bl=t.rgba[o+2]; a=t.rgba[o+3];
                 }
+                uint32_t w4[4] = {};
+                uint32_t bi = t.binding;
+                if (bi < 16 && c.textures[bi]) {
+                    const void *src = c.tex_snap[bi]
+                        ? (const void *)c.tex_data[bi]
+                        : (const void *)ptr<uint32_t>(c.textures[bi]);
+                    std::memcpy(w4, src, 16);
+                }
+                const auto inf = gxmtex::describe(w4);
                 std::snprintf(b, sizeof b,
-                    " t%u(%ux%u,c=%d,rt=%08x,m=%u,b=%u,rgba=%u,%u,%u,%u)",
-                    t.binding, t.width, t.height, (int)t.cube,
-                    t.target_addr, t.mip_count, t.lod_bias, r, g, bl, a);
+                    " t%u(%ux%u,ty=%u,fmt=%08x,sw=%u,d=%08x,rgba=%u,%u,%u,%u)",
+                    bi, t.width, t.height, inf.type, inf.base,
+                    inf.swizzle, inf.data, r, g, bl, a);
                 ts += b;
             }
-            float f0[4]={}, f1[4]={};
-            if (d.frag_mem && d.frag_mem_size >= 16)
-                std::memcpy(f0, d.frag_mem, 16);
+            uint32_t u0[20]={}, u1[4]={};
+            if (d.frag_mem && d.frag_mem_size >= 80)
+                std::memcpy(u0, d.frag_mem, 80);
             if (d.frag_mem && d.frag_mem_size >= 8208)
-                std::memcpy(f1, (const uint8_t*)d.frag_mem + 8192, 16);
-            logf("dbg fp %08x hb=%d b=%08x df=%u dw=%d cull=%u sten=%d fm=%u f0=(%.2f,%.2f,%.2f,%.2f) f1=(%.2f,%.2f,%.2f,%.2f)%s",
-                 dbg, (int)d.has_blend, d.blend, d.depth_func,
-                 (int)d.depth_write, d.cull, (int)d.stencil,
-                 d.frag_mem_size, f0[0], f0[1], f0[2], f0[3],
-                 f1[0], f1[1], f1[2], f1[3], ts.c_str());
+                std::memcpy(u1, (const uint8_t*)d.frag_mem + 8192, 16);
+            logf("dbg fp %08x hb=%d b=%08x fm=%u t=%s",
+                 dbg, (int)d.has_blend, d.blend, d.frag_mem_size, ts.c_str());
+            logf("  f0[0..9]=%08x %08x %08x %08x %08x %08x %08x %08x %08x %08x",
+                 u0[0],u0[1],u0[2],u0[3],u0[4],u0[5],u0[6],u0[7],u0[8],u0[9]);
+            logf("  f0[10..19]=%08x %08x %08x %08x %08x %08x %08x %08x %08x %08x",
+                 u0[10],u0[11],u0[12],u0[13],u0[14],u0[15],u0[16],u0[17],u0[18],u0[19]);
+            logf("  f1[0..3]=%08x %08x %08x %08x", u1[0],u1[1],u1[2],u1[3]);
         }
     }
     // Dois lados com profundidade diferente no verso (sombras do SFxT: frente "menor ou igual", verso "maior ou
@@ -3642,12 +3653,6 @@ VT_HLE(sceGxmPrecomputedFragmentStateSetAllTextures) {
     if (mem) wr32(mem + 64, arg(ctx, 1));
     ret(ctx, SCE_OK);
 }
-// Default uniform buffer do estado pré-calculado (as cores/parâmetros do material): mem + 68.
-VT_HLE(sceGxmPrecomputedFragmentStateSetDefaultUniformBuffer) {
-    const uint32_t mem = rd32(arg(ctx, 0) + 4);
-    if (mem) wr32(mem + 68, arg(ctx, 1));
-    ret(ctx, SCE_OK);
-}
 VT_HLE(sceGxmSetPrecomputedFragmentState) {
     const uint32_t st = arg(ctx, 1);
     if (st) {
@@ -3655,16 +3660,10 @@ VT_HLE(sceGxmSetPrecomputedFragmentState) {
             c->fprog = rd32(st);
             const uint32_t mem = rd32(st + 4);
             if (mem) {
-                if (rd32(mem + 68)) c->funiform = rd32(mem + 68);
-                else if (rd32(mem)) c->funiform = rd32(mem);
+                if (rd32(mem)) c->funiform = rd32(mem);
                 const uint32_t tex = rd32(mem + 64);
                 if (tex) {
-                    for (int i = 0; i < 16; i++) {
-                        c->textures[i] = tex + i * 16;
-                        // Sem isto o desenho usa a cópia antiga (tex_data) do último sceGxmSetFragmentTexture:
-                        // o modelo sai com a textura de outro desenho.
-                        c->tex_snap[i] = false;
-                    }
+                    for (int i = 0; i < 16; i++) c->textures[i] = tex + i * 16;
                 }
             }
         }
