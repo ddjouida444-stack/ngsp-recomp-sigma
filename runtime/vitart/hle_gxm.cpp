@@ -3631,11 +3631,20 @@ VT_HLE(sceGxmSetPrecomputedVertexState) {
     }
     ret(ctx, SCE_OK);
 }
+// Host-side texture descriptor snapshots: avoids overflowing guest 0x80-byte precomputed state.
+struct PfTexState {
+    uint8_t desc[16][16] = {};
+    bool valid[16] = {};
+};
+static std::unordered_map<uint32_t, PfTexState> g_pf_tex;
 VT_HLE(sceGxmPrecomputedFragmentStateInit) {
     std::memset(ptr<uint8_t>(arg(ctx, 0)), 0, 0x10);
     wr32(arg(ctx, 0) + 0, arg(ctx, 1));
     wr32(arg(ctx, 0) + 4, arg(ctx, 2));
-    if (arg(ctx, 2)) std::memset(ptr<uint8_t>(arg(ctx, 2)), 0, 0x80);
+    if (arg(ctx, 2)) {
+        std::memset(ptr<uint8_t>(arg(ctx, 2)), 0, 0x80);
+        g_pf_tex.erase(arg(ctx, 2));
+    }
     ret(ctx, SCE_OK);
 }
 VT_HLE(sceGxmPrecomputedFragmentStateSetUniformBuffer) {
@@ -3648,27 +3657,32 @@ VT_HLE(sceGxmPrecomputedFragmentStateSetAllUniformBuffers) {
     if (mem && arg(ctx, 1)) std::memcpy(ptr<uint8_t>(mem), ptr<uint8_t>(arg(ctx, 1)), 64);
     ret(ctx, SCE_OK);
 }
-static std::unordered_map<uint32_t, std::array<uint8_t, 256>>
-    g_pf_tex;
-static std::unordered_map<uint32_t, uint32_t> g_pf_tex_len;
+static void pf_copy_texture_host(uint32_t mem, uint32_t slot, uint32_t tp) {
+    PfTexState &st = g_pf_tex[mem];
+    uint32_t rs = 0, rsz = 0;
+    if (tp && region_of(tp, &rs, &rsz, nullptr) && (uint64_t)tp + 16 <= (uint64_t)rs + rsz) {
+        std::memcpy(st.desc[slot], ptr<uint8_t>(tp), 16);
+        st.valid[slot] = true;
+    } else {
+        std::memset(st.desc[slot], 0, 16);
+        st.valid[slot] = false;
+    }
+}
 VT_HLE(sceGxmPrecomputedFragmentStateSetAllTextures) {
-    const uint32_t mem = rd32(arg(ctx, 0) + 4);
-    const uint32_t tp = arg(ctx, 1);
+    const uint32_t mem = rd32(arg(ctx, 0) + 4), tp = arg(ctx, 1);
     if (mem) {
         wr32(mem + 64, tp);
-        uint32_t rs = 0, rsz = 0;
-        if (tp && region_of(tp, &rs, &rsz, nullptr) && tp >= rs) {
-            uint32_t av = (uint32_t)std::min<uint64_t>(
-                256, (uint64_t)rs + rsz - tp);
-            std::array<uint8_t, 256> buf{};
-            std::memcpy(buf.data(), ptr<uint8_t>(tp), av);
-            g_pf_tex[mem] = buf;
-            g_pf_tex_len[mem] = av;
+        if (tp) {
+            for (uint32_t i = 0; i < 16; i++) pf_copy_texture_host(mem, i, tp + 16 * i);
         } else {
             g_pf_tex.erase(mem);
-            g_pf_tex_len.erase(mem);
         }
     }
+    ret(ctx, SCE_OK);
+}
+VT_HLE(sceGxmPrecomputedFragmentStateSetTexture) {
+    const uint32_t mem = rd32(arg(ctx, 0) + 4), slot = arg(ctx, 1);
+    if (mem && slot < 16) pf_copy_texture_host(mem, slot, arg(ctx, 2));
     ret(ctx, SCE_OK);
 }
 VT_HLE(sceGxmPrecomputedFragmentStateSetDefaultUniformBuffer) {
@@ -3687,19 +3701,15 @@ VT_HLE(sceGxmSetPrecomputedFragmentState) {
                     if (uint32_t u = rd32(mem + 4 * i)) c->fub[i] = u;
                 if (rd32(mem + 68)) c->funiform = rd32(mem + 68);
                 else if (rd32(mem)) c->funiform = rd32(mem);
-                const uint32_t tex = rd32(mem + 64);
-                if (tex) {
-                    auto it = g_pf_tex.find(mem);
-                    uint32_t av = (it != g_pf_tex.end())
-                        ? g_pf_tex_len[mem] : 0;
+                auto it = g_pf_tex.find(mem);
+                if (it != g_pf_tex.end()) {
                     for (int i = 0; i < 16; i++) {
-                        c->textures[i] = tex + i * 16;
-                        if (it != g_pf_tex.end()
-                            && (uint32_t)(i + 1) * 16 <= av) {
-                            std::memcpy(c->tex_data[i],
-                                it->second.data() + i * 16, 16);
+                        if (it->second.valid[i]) {
+                            c->textures[i] = mem;
+                            std::memcpy(c->tex_data[i], it->second.desc[i], 16);
                             c->tex_snap[i] = true;
                         } else {
+                            c->textures[i] = 0;
                             c->tex_snap[i] = false;
                         }
                     }
