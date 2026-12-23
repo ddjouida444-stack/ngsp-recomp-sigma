@@ -46,6 +46,32 @@ std::atomic<uint8_t> g_active{0};
 std::atomic<bool> g_touch{false};
 std::atomic<float> g_tx{0}, g_ty{0};
 std::atomic<bool> g_keys[256];
+std::atomic<int> g_cheats{0}; // bit 0: HP, bit 1: Ninpo/Ki, bit 2: Essence (PCSE00021 v1.00)
+
+void cheat_write32(uint32_t addr, uint32_t val) {
+    uint32_t rs = 0, rsz = 0;
+    if (vt::region_of(addr, &rs, &rsz, nullptr) && addr >= rs && (uint64_t)addr + 4 <= (uint64_t)rs + rsz) {
+        if (uint32_t *p = vt::ptr<uint32_t>(addr)) *p = val;
+    }
+}
+
+void apply_cheats_pcse00021() {
+    const int m = g_cheats.load(std::memory_order_relaxed);
+    if (!m) return;
+    if (m & 1) { // دم لا نهائي (Infinite Health)
+        cheat_write32(0x81E37BB4u, 0x0E100E10u);
+        cheat_write32(0x81E37BB8u, 0x0E100E10u);
+        cheat_write32(0x81E37B84u, 0xFFFF0E10u);
+        cheat_write32(0x81E37B94u, 0x0E100E10u);
+    }
+    if (m & 2) { // سحر نينبو لا نهائي (Infinite Ki / Ninpo)
+        cheat_write32(0x81E37BBCu, 0x04D004D0u);
+    }
+    if (m & 4) { // أموال لا نهائية (999,999 Essence)
+        cheat_write32(0x81E35530u, 0x000F423Fu);
+        cheat_write32(0x81E36980u, 0x000F423Fu);
+    }
+}
 
 // a thread pede JNIEnv uma vez e fica presa à VM até acabar (as threads do jogo nunca acabam antes do processo)
 JNIEnv *env() {
@@ -230,6 +256,7 @@ bool borderless() { return true; }
 // controles (host_input.h): o Java já somou a tela e o controle físico
 namespace hostin {
 State poll() {
+    apply_cheats_pcse00021();
     const vt::droid::Pad p = vt::droid::pad();
     State s;
     s.buttons = p.buttons, s.lx = p.lx, s.ly = p.ly, s.rx = p.rx, s.ry = p.ry, s.active = p.active;
@@ -246,6 +273,7 @@ void pedir_graficos(int escala, int ampliacao); // games/<jogo>/game.cpp: aplica
 }
 JF(nativeGraficos)(JNIEnv *, jclass, jint escala, jint ampliacao) { vt::pedir_graficos(escala, ampliacao); }
 JF(nativeMenuGraficos)(JNIEnv *, jclass) { vt::menu::abrir(); }
+JF(nativeSetCheats)(JNIEnv *, jclass, jint mask) { g_cheats.store((int)mask, std::memory_order_relaxed); }
 namespace vt::menu { void toque(int item, int acao); }
 namespace gvk::vkb { bool menu_retangulo(float r[4]); }
 JF(nativeMenuToque)(JNIEnv *, jclass, jint item, jint acao) { vt::menu::toque(item, acao); }
