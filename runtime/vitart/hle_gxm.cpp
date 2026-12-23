@@ -2505,6 +2505,24 @@ static void vk_draw_impl(Context &c, uint32_t prim, uint32_t itype, uint32_t ida
             }
         }
     }
+    static const bool log_agua = getenv("VITART_LOG_AGUA") != nullptr;
+    if (log_agua && vp && fp) {
+        static std::set<std::array<uint32_t, 3>> seen;
+        static std::mutex am;
+        const std::lock_guard<std::mutex> l(am);
+        if (seen.size() < 600 && seen.insert({vp->program, fp->program, d.blend}).second) {
+            logf("agua draw#%zu f=%u vp=%s fp=%s tgt=%08x ic=%u blend=%d/%08x tex=%zu fusz=%u",
+                 seen.size(), g_present_frame.load(), spv_name(vp->program).c_str(),
+                 spv_name(fp->program).c_str(), d.target_addr, d.index_count,
+                 (int)d.has_blend, d.blend, d.textures.size(), d.frag_uniforms_size);
+            for (const auto &t : d.textures)
+                logf("agua   tex b=%u %ux%u rt=%08x depth=%d cube=%d data=%d", t.binding,
+                     t.width, t.height, t.target_addr, (int)t.depth, (int)t.cube, t.rgba != nullptr);
+            const float *u = reinterpret_cast<const float *>(d.frag_uniforms);
+            for (uint32_t i = 0; u && i + 4 <= d.frag_uniforms_size / 4 && i < 32; i += 4)
+                logf("agua   fu[%u]= %.4g %.4g %.4g %.4g", i, u[i], u[i + 1], u[i + 2], u[i + 3]);
+        }
+    }
     bool drew;
     if (c.two_sided && (bfunc != d.depth_func || bwrite != d.depth_write) && !g_dbg_zalways) {
         const uint32_t ffunc = d.depth_func;
