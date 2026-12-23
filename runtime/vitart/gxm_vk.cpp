@@ -456,6 +456,11 @@ void barrier(Image &im, VkImageLayout to) {
 // upload e um par de timestamps. A CPU grava uma vaga enquanto a GPU executa a outra.
 constexpr uint32_t kSlots = 2;
 VkCommandBuffer g_cmds[kSlots] = {};
+// Envios de textura do quadro num comando à parte, executado antes do quadro na mesma submissão:
+// evita fechar e reabrir a passada de render no meio em GPUs tile-based (Mali, Adreno).
+// VITART_VK_UPLOAD_INLINE=1 volta ao envio dentro do quadro.
+VkCommandBuffer g_upcmds[kSlots] = {};
+bool g_up_open = false;
 VkFence g_fences[kSlots] = {};
 VkDescriptorPool g_dpools[kSlots] = {};
 bool g_pend[kSlots] = {}, g_tsopen[kSlots] = {};
@@ -578,6 +583,22 @@ bool g_pass_limpa = false;
 void end_pass_(int linha) {
     if (!g_open) return;
     vkCmdEndRenderPass(g_cmd);
+    static const bool pdiag = getenv("VITART_PASS_DIAG") != nullptr;
+    if (pdiag) {
+        static std::string txt;
+        static uint64_t quadro = 0;
+        if (quadro != g_frame_no) {
+            if (!txt.empty() && g_frame_no % 600 == 1) vt::logf("vitart: passadas do quadro %llu:%s", (unsigned long long)quadro, txt.c_str());
+            txt.clear(), quadro = g_frame_no;
+        }
+        uint32_t addr = 0;
+        for (auto &[a, tt] : g_targets)
+            if (&tt == g_open) addr = a;
+        char b[112];
+        std::snprintf(b, sizeof b, " [%08x %ux%u%s fechou:%d d%u]", addr, g_open->color.w, g_open->color.h,
+                      g_pass_limpa ? " limpa" : "", linha, g_draws_in_frame);
+        txt += b;
+    }
     (void)linha;
     g_open = nullptr;
     g_last_pipe = VK_NULL_HANDLE;
@@ -721,8 +742,16 @@ bool frame_flush(bool wait) {
         g_tsopen[g_fi] = g_qpool != VK_NULL_HANDLE;
         VKC(vkEndCommandBuffer(g_cmd));
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-        si.commandBufferCount = 1;
-        si.pCommandBuffers = &g_cmd;
+        VkCommandBuffer cbs[2] = {g_upcmds[g_fi], g_cmd};
+        if (g_up_open) {
+            VKC(vkEndCommandBuffer(g_upcmds[g_fi]));
+            g_up_open = false;
+            si.commandBufferCount = 2;
+            si.pCommandBuffers = cbs;
+        } else {
+            si.commandBufferCount = 1;
+            si.pCommandBuffers = &g_cmd;
+        }
         VKC(vkResetFences(g_dev, 1, &g_fence));
         VKC(vkQueueSubmit(g_queue, 1, &si, g_fence));
         g_stats.submits++;
@@ -1020,7 +1049,7 @@ void level_barrier(Image &im, uint32_t level, VkImageLayout from, VkImageLayout 
     b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     b.image = im.img;
     b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, level, 1, 0, 1};
-    vkCmdPipelineBarrier(g_cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+    vkCmdPipelineBarrier(g_cur, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
 }
 
 uint32_t mip_levels(uint32_t w, uint32_t h) {
@@ -1062,14 +1091,28 @@ bool upload_texture(Image &im, uint32_t w, uint32_t h, const uint8_t *rgba, bool
         at = ring_put(nullptr, bytes, 64);
         for (uint32_t y = 0; y < h; y++) std::memcpy(g_ring_ptr + at + (size_t)y * linha * 4, rgba + (size_t)y * w * 4, (size_t)w * 4);
     }
-    end_pass();
+    static const bool inline_up = getenv("VITART_VK_UPLOAD_INLINE") != nullptr;
+    const bool separado = !inline_up && g_recording && g_cur == g_cmd && g_upcmds[g_fi];
+    VkCommandBuffer cb = g_cmd;
+    if (separado) {
+        if (!g_up_open) {
+            VKC(vkResetCommandBuffer(g_upcmds[g_fi], 0));
+            VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+            bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            VKC(vkBeginCommandBuffer(g_upcmds[g_fi], &bi));
+            g_up_open = true;
+        }
+        cb = g_cur = g_upcmds[g_fi];
+    } else {
+        end_pass();
+    }
     barrier(im, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     VkBufferImageCopy c{};
     c.bufferOffset = at;
     c.bufferRowLength = linha;
     c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     c.imageExtent = {w, h, 1};
-    vkCmdCopyBufferToImage(g_cmd, origem, im.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+    vkCmdCopyBufferToImage(cb, origem, im.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
     // Níveis seguintes por redução linear do anterior; ao fim todos ficam TRANSFER_SRC.
     for (uint32_t l = 1; l < mips; l++) {
         level_barrier(im, l - 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
@@ -1078,7 +1121,7 @@ bool upload_texture(Image &im, uint32_t w, uint32_t h, const uint8_t *rgba, bool
         bl.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l, 0, 1};
         bl.srcOffsets[1] = {(int32_t)std::max(1u, w >> (l - 1)), (int32_t)std::max(1u, h >> (l - 1)), 1};
         bl.dstOffsets[1] = {(int32_t)std::max(1u, w >> l), (int32_t)std::max(1u, h >> l), 1};
-        vkCmdBlitImage(g_cmd, im.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, im.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl,
+        vkCmdBlitImage(cb, im.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, im.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl,
                        VK_FILTER_LINEAR);
     }
     if (mips > 1) {
@@ -1086,6 +1129,7 @@ bool upload_texture(Image &im, uint32_t w, uint32_t h, const uint8_t *rgba, bool
         im.layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     }
     barrier(im, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    if (separado) g_cur = g_cmd;
     return true;
 }
 
@@ -2659,9 +2703,9 @@ bool present(uint32_t addr) {
     // no shader: o driver antigo da Adreno 650 (512.502) dava tela preta ao amostrar com filtro linear o alvo
     // alargado da luta (widescreen nativo, 2328 de largura em 2x), e só lá; ponto (Pixel, a saída do FSR) segue por
     // desenho. VITART_COMPOR=desenho força o desenho também no linear (teste).
-    static const bool linear_desenho = getenv("VITART_COMPOR") && !std::strcmp(getenv("VITART_COMPOR"), "desenho");
+    static const bool linear_blit = getenv("VITART_COMPOR") && !std::strcmp(getenv("VITART_COMPOR"), "blit");
     const bool ponto = amp || up::g_modo == up::kPixel;
-    const bool por_desenho = rp && g_cp_fb && (ponto || linear_desenho);
+    const bool por_desenho = rp && g_cp_fb && (ponto || !linear_blit);
     {
         static int ultimo = -1;
         const int caminho = por_desenho ? (ponto ? 0 : 1) : 2;
@@ -2902,6 +2946,7 @@ bool init(bool validation, bool window) {
     cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     cai.commandBufferCount = 1;
     for (auto &cb : g_cmds) VKC(vkAllocateCommandBuffers(g_dev, &cai, &cb));
+    for (auto &cb : g_upcmds) VKC(vkAllocateCommandBuffers(g_dev, &cai, &cb));
     VKC(vkAllocateCommandBuffers(g_dev, &cai, &g_pcmd));
     g_cur = g_cmd;
     VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
@@ -3633,6 +3678,15 @@ bool draw(const Draw &d) {
     if (!get_target(d.target_addr, d.target_w, d.target_h, tgt)) return false;
     if (d.depth_addr && d.target_addr && d.depth_write && d.depth_func != 7)
         g_depth_owner[d.depth_addr] = d.target_addr;
+    if (d.target_addr == 0xa0978000u && !d.textures.empty() && d.textures[0].depth) {
+        static int do_log = 0;
+        if (do_log < 4) {
+            do_log++;
+            auto it_o = g_depth_owner.find(d.textures[0].target_addr);
+            vt::logf("ngsp dof_depth t=0x%08x owner=0x%08x d_addr=0x%08x",
+                     d.textures[0].target_addr, it_o != g_depth_owner.end() ? it_o->second : 0u, d.depth_addr);
+        }
+    }
     post_before_draw(d, *tgt);
     if (d.depth_write) g_dw_frame++;
 
@@ -3948,6 +4002,14 @@ bool draw(const Draw &d) {
         vkCmdSetViewport(g_cmd, 0, 1, &vp);
         g_last_vp = vp;
         g_last_vp_ok = true;
+    }
+    if (static const bool dg = getenv("VITART_POST_DIAG") != nullptr; dg && d.view_inv_ok) {
+        static uint64_t n = 0, principal = 0;
+        n++;
+        if (d.target_addr == g_main_addr) principal++;
+        if (n % 5000 == 0)
+            vt::logf("vitart: pós diag gvk: %llu com projeção, %llu no alvo principal 0x%08x (este 0x%08x)", (unsigned long long)n,
+                     (unsigned long long)principal, g_main_addr, d.target_addr);
     }
     if (d.view_inv_ok && d.target_addr == g_main_addr && (d.depth_func != 7 || d.depth_write)) {
         vt::pbr::screen_to_view(d.view_inv, vp.x, vp.y, vp.width, vp.height, vp.minDepth, vp.maxDepth, g_post_s2v);
