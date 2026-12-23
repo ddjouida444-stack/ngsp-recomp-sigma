@@ -10,6 +10,16 @@ TC="$NDK/toolchains/llvm/prebuilt/windows-x86_64/bin"
 T=--target=aarch64-linux-android28
 OBJ=build/rt_obj; mkdir -p "$OBJ" build/lib
 INC="-Iruntime/arm -Iruntime/vitart -Ithird_party/libatrac9/src -Ithird_party/stb -Ithird_party/font8x8 -Ithird_party/ffmpeg-android/include"
+SPV_LIBS=""
+if [ -f _deps/spirv-tools/include/spirv-tools/optimizer.hpp ] && \
+   [ -f _deps/spirv-tools-build/source/opt/libSPIRV-Tools-opt.a ] && \
+   [ -f _deps/spirv-tools-build/source/libSPIRV-Tools.a ]; then
+  INC="$INC -I_deps/spirv-tools/include -DVITART_HAS_SPIRV_TOOLS=1"
+  SPV_LIBS="_deps/spirv-tools-build/source/opt/libSPIRV-Tools-opt.a _deps/spirv-tools-build/source/libSPIRV-Tools.a"
+  echo "SPIRV-Tools: habilitado (arm64-v8a)"
+else
+  echo "SPIRV-Tools: ausente (compilando sem spv_otimizar)"
+fi
 CXXF="$T -std=c++20 ${OPT:--O2} -fPIC -w -include runtime/vitart/plat.h -ffunction-sections -fdata-sections $INC"
 export TC CXXF T INC OBJ
 
@@ -32,7 +42,7 @@ done
   -Wl,--gc-sections -Wl,--no-undefined -Wl,-z,max-page-size=16384 -Wl,-soname,libvitart.so \
   third_party/ffmpeg-android/lib/libavformat.a third_party/ffmpeg-android/lib/libavcodec.a \
   third_party/ffmpeg-android/lib/libswresample.a third_party/ffmpeg-android/lib/libswscale.a \
-  third_party/ffmpeg-android/lib/libavutil.a -lz \
+  third_party/ffmpeg-android/lib/libavutil.a $SPV_LIBS -lz \
   -lvulkan -laaudio -landroid -llog -ldl -lm
 "$TC/llvm-strip" --strip-unneeded build/lib/libvitart.so
 # o Vulkan vem do shim do APK (libvkshim.so, scripts/build-android-vkshim.sh, rodar depois deste)
