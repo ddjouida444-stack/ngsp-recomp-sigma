@@ -285,6 +285,15 @@ static void dump_draw(Context &c, uint32_t prim, uint32_t itype, uint32_t idata,
 // FNV-1a de 64 bits do binário do programa; programa sem cache é gravado em <dir>/miss/<hash>.gxp para a
 // próxima geração do cache, e o desenho fica de fora.
 static uint32_t gxp_param(uint32_t prog, uint32_t i);
+static bool uses_buffer0(uint32_t prog) {
+    if (!prog) return false;
+    const uint32_t n = rd32(prog + 0x24);
+    for (uint32_t i = 0; i < n; i++) {
+        const uint8_t *q = ptr<uint8_t>(gxp_param(prog, i));
+        if ((q[4] & 15) == 1 && (q[5] >> 4) == 0) return true;
+    }
+    return false;
+}
 static int g_vk = -1; // -1 = ainda não decidido
 static std::string g_spv_dir;
 static std::string g_shader_ext = ".spv"; // ".dx11" no Direct3D 11
@@ -1857,7 +1866,8 @@ static void vk_draw_impl(Context &c, uint32_t prim, uint32_t itype, uint32_t ida
     if (c.vuniform && vsize) d.vert_uniforms = ptr<uint8_t>(c.vuniform), d.vert_uniforms_size = vsize;
     if (c.funiform && fsize) d.frag_uniforms = ptr<uint8_t>(c.funiform), d.frag_uniforms_size = fsize;
     std::vector<uint8_t> vmem_buf, fmem_buf;
-    auto pack_ub = [&](uint32_t def_addr, uint32_t def_sz, const uint32_t *ubs, std::vector<uint8_t> &out) -> bool {
+    auto pack_ub = [&](uint32_t def_addr, uint32_t def_sz, const uint32_t *ubs, std::vector<uint8_t> &out, bool need0) -> bool {
+        need0 = need0 && ubs[0] && ubs[0] != def_addr;
         auto copy_safe = [&](uint32_t addr, uint8_t *dst, uint32_t sz, const char *tag) {
             uint32_t rs = 0, rsz = 0;
             if (!addr || !region_of(addr, &rs, &rsz, nullptr) || addr < rs) {
@@ -1870,13 +1880,13 @@ static void vk_draw_impl(Context &c, uint32_t prim, uint32_t itype, uint32_t ida
         };
         uint32_t max_i = 0;
         for (uint32_t i = 1; i < 16; i++) if (ubs[i]) max_i = i;
-        if (!max_i && (!ubs[0] || def_sz)) return false;
+        if (!max_i && (!ubs[0] || (def_sz && !need0))) return false;
         const uint32_t base0 = 8192u;
         uint32_t rs = 0, rsz = 0;
         const uint32_t tail_sz = (max_i && ubs[max_i] && region_of(ubs[max_i], &rs, &rsz, nullptr) &&
                                   (uint64_t)ubs[max_i] + 32768u <= (uint64_t)rs + rsz) ? 32768u : 8192u;
         out.assign(base0 + (max_i ? (max_i - 1) * 8192u + tail_sz : 0), 0);
-        if (def_addr && def_sz) copy_safe(def_addr, out.data(), std::min<uint32_t>(def_sz, 8192u), "def");
+        if (!need0 && def_addr && def_sz) copy_safe(def_addr, out.data(), std::min<uint32_t>(def_sz, 8192u), "def");
         else if (ubs[0]) copy_safe(ubs[0], out.data(), 8192u, "u0");
         for (uint32_t i = 1; i <= max_i; i++) {
             if (!ubs[i]) continue;
@@ -1939,8 +1949,8 @@ static void vk_draw_impl(Context &c, uint32_t prim, uint32_t itype, uint32_t ida
                  vp->program, spv_name(vp->program).c_str(), vsize, (int)d.raw_attrs.size(), ins.c_str());
         }
     }
-    if (pack_ub(c.vuniform, vsize, c.vub, vmem_buf)) d.vert_mem = vmem_buf.data(), d.vert_mem_size = (uint32_t)vmem_buf.size();
-    if (pack_ub(c.funiform, fsize, c.fub, fmem_buf)) d.frag_mem = fmem_buf.data(), d.frag_mem_size = (uint32_t)fmem_buf.size();
+    if (pack_ub(c.vuniform, vsize, c.vub, vmem_buf, uses_buffer0(vp->program))) d.vert_mem = vmem_buf.data(), d.vert_mem_size = (uint32_t)vmem_buf.size();
+    if (pack_ub(c.funiform, fsize, c.fub, fmem_buf, uses_buffer0(fp->program))) d.frag_mem = fmem_buf.data(), d.frag_mem_size = (uint32_t)fmem_buf.size();
     d.vs = vs->data(), d.vs_size = (uint32_t)vs->size() * 4;
     d.fs = fs->data(), d.fs_size = (uint32_t)fs->size() * 4;
     const PbrProgInfo &pinfo_f = pbr_prog(fp->program);
