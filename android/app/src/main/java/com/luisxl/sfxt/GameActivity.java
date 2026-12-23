@@ -63,6 +63,10 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     static native boolean nativeTrophyTouch(int x, int y);
     static native void nativeGraficos(int escala, int ampliacao); // ampliação: 0 desativada, 1 pixel, 2 FSR
     static native void nativeMenuGraficos(); // abre o menu de opções gráficas dentro do jogo
+    static native void nativeSetCheats(int mask); // PCSE00021 v1.00 cheats (bit0=HP, bit1=Ki, bit2=Essence)
+    static void aplicarCheats(int mask) {
+        try { nativeSetCheats(mask); } catch (Throwable ignored) {}
+    }
     static native void nativeMenuToque(int item, int acao); // toque no painel: item e -1/+1 (setas) ou 0 (nome)
     static native float[] nativeMenuRetangulo(); // painel aberto: [x, y, largura, altura] em frações da tela
     // geometria do último painel desenhado (renderMenu): largura, altura, topo dos itens, altura da linha, itens,
