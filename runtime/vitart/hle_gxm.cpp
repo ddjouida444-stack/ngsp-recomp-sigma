@@ -1865,7 +1865,7 @@ static void vk_draw_impl(Context &c, uint32_t prim, uint32_t itype, uint32_t ida
     const uint32_t vsize = rd32(vp->program + 0x64) * 4, fsize = rd32(fp->program + 0x64) * 4;
     if (c.vuniform && vsize) d.vert_uniforms = ptr<uint8_t>(c.vuniform), d.vert_uniforms_size = vsize;
     if (c.funiform && fsize) d.frag_uniforms = ptr<uint8_t>(c.funiform), d.frag_uniforms_size = fsize;
-    std::vector<uint8_t> vmem_buf, fmem_buf;
+    static thread_local std::vector<uint8_t> vmem_buf, fmem_buf;
     auto pack_ub = [&](uint32_t def_addr, uint32_t def_sz, const uint32_t *ubs, std::vector<uint8_t> &out, bool need0) -> bool {
         need0 = need0 && ubs[0] && ubs[0] != def_addr;
         auto copy_safe = [&](uint32_t addr, uint8_t *dst, uint32_t sz, const char *tag) {
@@ -1879,7 +1879,11 @@ static void vk_draw_impl(Context &c, uint32_t prim, uint32_t itype, uint32_t ida
             std::memcpy(dst, ptr<uint8_t>(addr), av);
         };
         uint32_t max_i = 0;
-        for (uint32_t i = 1; i < 16; i++) if (ubs[i]) max_i = i;
+        for (uint32_t i = 1; i < 16; i++) {
+            uint32_t prs = 0, prsz = 0;
+            if (ubs[i] && region_of(ubs[i], &prs, &prsz, nullptr) && ubs[i] >= prs)
+                max_i = i;
+        }
         if (!max_i && (!ubs[0] || (def_sz && !need0))) return false;
         const uint32_t base0 = 8192u;
         uint32_t rs = 0, rsz = 0;
