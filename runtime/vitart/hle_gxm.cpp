@@ -2213,6 +2213,25 @@ static void vk_draw_impl(Context &c, uint32_t prim, uint32_t itype, uint32_t ida
     pincel(d, fp->program, pincel_uniforms);
     const uint64_t t_p1 = now_ns();
     ultrawide(d, vp->program, c.vuniform, c.vuniform ? vsize : 0, uw_uniforms, text_copy);
+    if (vp && vp->program == 0x81c32bbcu && fp && fp->program == 0x81c3299cu && !d.textures.empty()) {
+        auto bvs = spv_of(0x81a7abf8u), bfs = spv_of(0x81a7a0c8u);
+        if (bvs && bfs) {
+            static const float vid_attrs[24] = {
+                -1.f,  3.f, 0.f, 1.f,   3.f, -1.f, 0.f, 1.f,  -1.f, -1.f, 0.f, 1.f,
+                 0.f, -1.f, 0.f, 0.f,   2.f,  1.f, 0.f, 0.f,   0.f,  1.f, 0.f, 0.f,
+            };
+            static const uint16_t vid_idx[3] = {0, 1, 2};
+            d.vs = bvs->data(); d.vs_size = (uint32_t)bvs->size() * 4;
+            d.fs = bfs->data(); d.fs_size = (uint32_t)bfs->size() * 4;
+            d.raw_streams.clear(); d.raw_attrs.clear();
+            d.attr_count = 2; d.vertex_count = 3; d.attrs = vid_attrs;
+            d.index_data = vid_idx; d.index_size = 2; d.index_count = 3;
+            d.vertex_offset = 0; d.topology = 0; d.cull = 0;
+        }
+    }
+    const uint64_t tg = now_ns();
+    const uint32_t bfunc = (c.back_depth_func >> 22) & 7;
+    const bool bwrite = c.back_depth_write == 0;
     static const char *skip_fp = getenv("VITART_SKIP_FP");
     if (skip_fp && *skip_fp && fp && spv_name(fp->program) == skip_fp)
         return;
