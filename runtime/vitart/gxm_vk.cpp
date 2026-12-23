@@ -74,6 +74,10 @@ VkFence g_fence = VK_NULL_HANDLE;
 VkPhysicalDeviceMemoryProperties g_memprops{};
 VkRenderPass g_rp = VK_NULL_HANDLE;
 VkRenderPass g_rp_clear = VK_NULL_HANDLE; // o mesmo, com a profundidade e o stencil limpos no começo (compatível)
+VkRenderPass g_rp_clear_dc = VK_NULL_HANDLE; // cor DONT_CARE + depth/stencil CLEAR (tile-based / Mali-G57)
+VkPipeline g_last_pipe = VK_NULL_HANDLE;
+VkViewport g_last_vp{};
+bool g_last_vp_ok = false;
 VkDescriptorSetLayout g_dsl[5] = {}; // 3: mapas do PBR, 4: parâmetros do PBR
 VkPipelineLayout g_layout = VK_NULL_HANDLE;
 VkSampler g_sampler = VK_NULL_HANDLE, g_sampler_nearest = VK_NULL_HANDLE;
@@ -502,6 +506,8 @@ VkDescriptorPool g_tex_pool = VK_NULL_HANDLE;
 constexpr uint32_t kTexSets = 4096;
 std::unordered_map<uint64_t, VkDescriptorSet> g_tex_sets;
 bool g_tex_sets_stale = false;
+uint64_t g_last_tex_key = 0;
+VkDescriptorSet g_last_tex_set = VK_NULL_HANDLE;
 
 bool begin_cmd() {
     VKC(vkResetCommandBuffer(g_cmd, 0));
@@ -572,23 +578,10 @@ bool g_pass_limpa = false;
 void end_pass_(int linha) {
     if (!g_open) return;
     vkCmdEndRenderPass(g_cmd);
-    static const bool pdiag = getenv("VITART_PASS_DIAG") != nullptr;
-    if (pdiag) {
-        static std::string txt;
-        static uint64_t quadro = 0;
-        if (quadro != g_frame_no) {
-            if (!txt.empty() && g_frame_no % 600 == 1) vt::logf("vitart: passadas do quadro %llu:%s", (unsigned long long)quadro, txt.c_str());
-            txt.clear(), quadro = g_frame_no;
-        }
-        uint32_t addr = 0;
-        for (auto &[a, tt] : g_targets)
-            if (&tt == g_open) addr = a;
-        char b[112];
-        std::snprintf(b, sizeof b, " [%08x %ux%u%s fechou:%d d%u]", addr, g_open->color.w, g_open->color.h,
-                      g_pass_limpa ? " limpa" : "", linha, g_draws_in_frame);
-        txt += b;
-    }
+    (void)linha;
     g_open = nullptr;
+    g_last_pipe = VK_NULL_HANDLE;
+    g_last_vp_ok = false;
 }
 #define end_pass() end_pass_(__LINE__)
 
@@ -712,6 +705,8 @@ bool frame_begin() {
             if (!slot_wait(i)) return false;
         VKC(vkResetDescriptorPool(g_dev, g_tex_pool, 0));
         g_tex_sets.clear();
+        g_last_tex_set = VK_NULL_HANDLE;
+        g_last_tex_key = 0;
         g_tex_sets_stale = false;
     }
     if (!begin_cmd()) return false;
@@ -798,6 +793,48 @@ VkDeviceSize ring_put_guest(const void *data, VkDeviceSize n, VkDeviceSize align
     return at;
 }
 
+// Reuso de uniform buffers por conteúdo dentro do mesmo quadro (inspirado no Vita3K):
+// evita re-copiar 8KB-32KB+ idênticos centenas de vezes no anel durante o combate.
+// Seguro porque o anel só é reaproveitado quando g_reuso_gen avança e valida via memcmp.
+struct ReusoUB {
+    uint64_t hash;
+    VkDeviceSize n, at;
+    uint32_t gen;
+};
+constexpr uint32_t kReusoUB = 1024; // potência de 2
+ReusoUB g_reuso_ub[kReusoUB];
+VkDeviceSize ring_put_ub(const void *data, VkDeviceSize n, VkDeviceSize align) {
+    if (!data || n == 0 || n > (512u << 10))
+        return ring_put(data, n, align);
+    const uint8_t *b = static_cast<const uint8_t *>(data);
+    // Hash rápido (FNV-1a amostrado + bordas + tamanho)
+    uint64_t h = 1469598103934665603ull ^ n;
+    const VkDeviceSize step = (n > 256) ? (n / 32) : 1;
+    for (VkDeviceSize i = 0; i < n; i += step)
+        h = (h ^ b[i]) * 1099511628211ull;
+    h = (h ^ b[n - 1]) * 1099511628211ull;
+    const uint32_t base = (uint32_t)((h ^ (h >> 32)) & (kReusoUB - 1));
+    for (uint32_t i = 0; i < 4; i++) {
+        const ReusoUB &e = g_reuso_ub[(base + i) & (kReusoUB - 1)];
+        if (e.gen == g_reuso_gen && e.hash == h && e.n == n && (e.at & (align - 1)) == 0) {
+            if (std::memcmp(g_ring_ptr + e.at, data, (size_t)n) == 0) {
+                g_stats.reused_bytes += n;
+                return e.at;
+            }
+        }
+    }
+    const VkDeviceSize at = ring_put(data, n, align);
+    uint32_t slot = base;
+    for (uint32_t i = 0; i < 4; i++) {
+        if (g_reuso_ub[(base + i) & (kReusoUB - 1)].gen != g_reuso_gen) {
+            slot = (base + i) & (kReusoUB - 1);
+            break;
+        }
+    }
+    g_reuso_ub[slot] = {h, n, at, g_reuso_gen};
+    return at;
+}
+
 bool get_target(uint32_t addr, uint32_t w, uint32_t h, Target *&out) {
     auto it = g_targets.find(addr);
     if (it != g_targets.end()) {
@@ -809,6 +846,8 @@ bool get_target(uint32_t addr, uint32_t w, uint32_t h, Target *&out) {
         for (uint32_t i = 0; i < kSlots; i++) slot_wait(i);
         VKC(vkResetDescriptorPool(g_dev, g_tex_pool, 0));
         g_tex_sets.clear();
+        g_last_tex_set = VK_NULL_HANDLE;
+        g_last_tex_key = 0;
         g_tex_sets_stale = false;
         vkDestroyFramebuffer(g_dev, it->second.fb, nullptr);
         destroy(it->second.color), destroy(it->second.depth);
@@ -2926,6 +2965,9 @@ bool init(bool validation, bool window) {
     VKC(vkCreateRenderPass(g_dev, &rci, nullptr, &g_rp));
     at[1].loadOp = at[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
     if (vkCreateRenderPass(g_dev, &rci, nullptr, &g_rp_clear) != VK_SUCCESS) g_rp_clear = VK_NULL_HANDLE;
+    at[0].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    if (vkCreateRenderPass(g_dev, &rci, nullptr, &g_rp_clear_dc) != VK_SUCCESS) g_rp_clear_dc = VK_NULL_HANDLE;
+    at[0].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
 
     // Layout: set 0 = uniforms do vértice (0) e memória do vldst (1); set 1 = texturas do fragmento;
     // set 2 = uniforms e memória do fragmento.
@@ -3591,15 +3633,6 @@ bool draw(const Draw &d) {
     if (!get_target(d.target_addr, d.target_w, d.target_h, tgt)) return false;
     if (d.depth_addr && d.target_addr && d.depth_write && d.depth_func != 7)
         g_depth_owner[d.depth_addr] = d.target_addr;
-    if (d.target_addr == 0xa0978000u && !d.textures.empty() && d.textures[0].depth) {
-        static int do_log = 0;
-        if (do_log < 4) {
-            do_log++;
-            auto it_o = g_depth_owner.find(d.textures[0].target_addr);
-            vt::logf("ngsp dof_depth t=0x%08x owner=0x%08x d_addr=0x%08x",
-                     d.textures[0].target_addr, it_o != g_depth_owner.end() ? it_o->second : 0u, d.depth_addr);
-        }
-    }
     post_before_draw(d, *tgt);
     if (d.depth_write) g_dw_frame++;
 
@@ -3788,11 +3821,11 @@ bool draw(const Draw &d) {
                       : ring_put(d.attrs + (size_t)k * d.vertex_count * 4, (VkDeviceSize)d.vertex_count * 16, 16);
     const VkDeviceSize ioff = d.index_data ? ring_put_guest(d.index_data, (VkDeviceSize)d.index_count * d.index_size, 4)
                                            : ring_put(d.indices, (VkDeviceSize)d.index_count * 4, 4);
-    const VkDeviceSize vuoff = ring_put(d.vert_uniforms, d.vert_uniforms_size, g_ssbo_align);
-    const VkDeviceSize vmem_off = d.vert_mem ? ring_put(d.vert_mem, d.vert_mem_size, g_ssbo_align) : vuoff;
+    const VkDeviceSize vuoff = ring_put_ub(d.vert_uniforms, d.vert_uniforms_size, g_ssbo_align);
+    const VkDeviceSize vmem_off = d.vert_mem ? ring_put_ub(d.vert_mem, d.vert_mem_size, g_ssbo_align) : vuoff;
     const VkDeviceSize dbgoff = d.debug_vs ? ring_put(nullptr, (VkDeviceSize)d.vertex_count * 16, 4) : 0;
-    const VkDeviceSize fuoff = ring_put(d.frag_uniforms, d.frag_uniforms_size, g_ssbo_align);
-    const VkDeviceSize fmem_off = d.frag_mem ? ring_put(d.frag_mem, d.frag_mem_size, g_ssbo_align) : fuoff;
+    const VkDeviceSize fuoff = ring_put_ub(d.frag_uniforms, d.frag_uniforms_size, g_ssbo_align);
+    const VkDeviceSize fmem_off = d.frag_mem ? ring_put_ub(d.frag_mem, d.frag_mem_size, g_ssbo_align) : fuoff;
     const VkDeviceSize vurange = d.debug_vs ? (dbgoff + (VkDeviceSize)d.vertex_count * 16 - vuoff)
                                             : (d.vert_uniforms_size ? d.vert_uniforms_size : 16);
     const VkDeviceSize furange = d.frag_uniforms_size ? d.frag_uniforms_size : 16;
@@ -3825,9 +3858,12 @@ bool draw(const Draw &d) {
             key = (key ^ (uint64_t)(uintptr_t)ii.imageView) * 1099511628211ull;
             key = (key ^ (uint64_t)(uintptr_t)ii.sampler) * 1099511628211ull;
         }
-        auto it = g_tex_sets.find(key);
-        if (it != g_tex_sets.end()) {
+        if (g_last_tex_set != VK_NULL_HANDLE && key == g_last_tex_key) {
+            sets[1] = g_last_tex_set;
+        } else if (auto it = g_tex_sets.find(key); it != g_tex_sets.end()) {
             sets[1] = it->second;
+            g_last_tex_key = key;
+            g_last_tex_set = it->second;
         } else {
             VkDescriptorSetAllocateInfo dai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
             dai.descriptorPool = g_tex_pool;
@@ -3848,6 +3884,8 @@ bool draw(const Draw &d) {
             }
             vkUpdateDescriptorSets(g_dev, kTexBindings, w, 0, nullptr);
             g_tex_sets[key] = sets[1];
+            g_last_tex_key = key;
+            g_last_tex_set = sets[1];
         }
     }
     const uint32_t dyn[4] = {(uint32_t)vuoff, (uint32_t)vmem_off, (uint32_t)fuoff, (uint32_t)fmem_off};
@@ -3865,7 +3903,8 @@ bool draw(const Draw &d) {
         g_pass_limpa = tgt->clear_pending;
         if (tgt->clear_pending) {
             cv[1].depthStencil = {1.0f, tgt->clear_stencil};
-            rbi.renderPass = g_rp_clear;
+            static const bool fast_rp = getenv("VITART_VK_FAST_RP") && *getenv("VITART_VK_FAST_RP") == '1';
+            rbi.renderPass = (fast_rp && g_rp_clear_dc) ? g_rp_clear_dc : g_rp_clear;
             rbi.clearValueCount = 2;
             rbi.pClearValues = cv;
             tgt->clear_pending = false;
@@ -3873,10 +3912,15 @@ bool draw(const Draw &d) {
         }
         vkCmdBeginRenderPass(g_cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
         g_open = tgt;
+        g_last_pipe = VK_NULL_HANDLE;
+        g_last_vp_ok = false;
         g_stats.passes++;
         g_stats.pass_px += (uint64_t)tgt->color.w * tgt->color.h;
     }
-    vkCmdBindPipeline(g_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    if (pipe != g_last_pipe) {
+        vkCmdBindPipeline(g_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+        g_last_pipe = pipe;
+    }
     vkCmdBindDescriptorSets(g_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_layout, 0, 3, sets, 4, dyn);
     // Viewport do GXM: tela = deslocamento + escala * ndc. No Vulkan, x = desl - escala, largura = 2 * escala
     // (altura negativa inverte y, como a escala negativa do GXM).
@@ -3900,14 +3944,10 @@ bool draw(const Draw &d) {
         vp.x = (vp.x + halfpix) * rsx, vp.y = (vp.y + halfpix) * rs, vp.width *= rsx, vp.height *= rs;
     vp.minDepth = vp.minDepth < 0 ? 0 : (vp.minDepth > 1 ? 1 : vp.minDepth);
     vp.maxDepth = vp.maxDepth < 0 ? 0 : (vp.maxDepth > 1 ? 1 : vp.maxDepth);
-    vkCmdSetViewport(g_cmd, 0, 1, &vp);
-    if (static const bool dg = getenv("VITART_POST_DIAG") != nullptr; dg && d.view_inv_ok) {
-        static uint64_t n = 0, principal = 0;
-        n++;
-        if (d.target_addr == g_main_addr) principal++;
-        if (n % 5000 == 0)
-            vt::logf("vitart: pós diag gvk: %llu com projeção, %llu no alvo principal 0x%08x (este 0x%08x)", (unsigned long long)n,
-                     (unsigned long long)principal, g_main_addr, d.target_addr);
+    if (!g_last_vp_ok || std::memcmp(&g_last_vp, &vp, sizeof(vp)) != 0) {
+        vkCmdSetViewport(g_cmd, 0, 1, &vp);
+        g_last_vp = vp;
+        g_last_vp_ok = true;
     }
     if (d.view_inv_ok && d.target_addr == g_main_addr && (d.depth_func != 7 || d.depth_write)) {
         vt::pbr::screen_to_view(d.view_inv, vp.x, vp.y, vp.width, vp.height, vp.minDepth, vp.maxDepth, g_post_s2v);
