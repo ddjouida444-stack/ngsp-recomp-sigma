@@ -3682,12 +3682,9 @@ bool draw(const Draw &d) {
             static int snaplog = getenv("VITART_VK_SNAPLOG") ? atoi(getenv("VITART_VK_SNAPLOG")) : 0;
             if (snaplog > 0) {
                 snaplog--;
-                if (FILE *f = fopen("vk_snap.log", "a")) {
-                    fprintf(f, "desenho %u: binding %u lê %s de 0x%08x (dono 0x%08x %ux%u), desenha em 0x%08x prof 0x%08x\n",
-                            g_draws_in_frame, t.binding, t.depth ? "prof" : "cor", t.target_addr, owner, src.w, src.h,
-                            d.target_addr, d.depth_addr);
-                    fclose(f);
-                }
+                vt::logf("vk_snap: d=%u b=%u %s 0x%08x (dono 0x%08x %ux%u) -> 0x%08x prof 0x%08x",
+                         g_draws_in_frame, t.binding, t.depth ? "prof" : "cor", t.target_addr, owner, src.w, src.h,
+                         d.target_addr, d.depth_addr);
             }
             img_info[t.binding].imageView = snap.view;
             continue;
