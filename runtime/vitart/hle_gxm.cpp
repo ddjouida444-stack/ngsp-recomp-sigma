@@ -982,7 +982,6 @@ static bool g_pbr_ab_off = false;
 // Por que um desenho com textura difusa não recebeu PBR (relatório a cada 10 s): sem material, blend,
 // sem variante .pbr.spv, sem projeção em perspectiva.
 static uint64_t g_pbr_why[4] = {};
-static std::map<uint32_t, uint64_t> g_pbr_blends; // blends recusados (diagnóstico)
 static std::shared_ptr<std::vector<uint32_t>> spv_pbr_of(uint32_t prog) {
     auto it = g_spv_pbr.find(prog);
     if (it != g_spv_pbr.end()) return it->second;
@@ -1902,8 +1901,7 @@ static void vk_draw_impl(Context &c, uint32_t prim, uint32_t itype, uint32_t ida
         auto copy_safe = [&](uint32_t addr, uint8_t *dst, uint32_t sz, const char *tag) {
             uint32_t rs = 0, rsz = 0;
             if (!addr || !region_of(addr, &rs, &rsz, nullptr) || addr < rs) {
-                static int nl = 0;
-                if (addr && nl++ < 10) logf("ngsp bad_ub %s=%08x", tag, addr);
+                (void)tag;
                 return;
             }
             const uint32_t av = (uint32_t)std::min<uint64_t>(sz, (uint64_t)rs + rsz - addr);
@@ -1922,72 +1920,41 @@ static void vk_draw_impl(Context &c, uint32_t prim, uint32_t itype, uint32_t ida
                                   (uint64_t)ubs[max_i] + 32768u <= (uint64_t)rs + rsz) ? 32768u : 8192u;
         uint32_t full_sz = base0 + (max_i ? (max_i - 1) * 8192u + tail_sz : 0);
         uint32_t out_sz = (cap && cap < full_sz) ? cap : full_sz;
-        out.assign(out_sz, 0);
-        if (!need0 && def_addr && def_sz) copy_safe(def_addr, out.data(), std::min<uint32_t>(def_sz, out_sz), "def");
-        else if (ubs[0]) copy_safe(ubs[0], out.data(), std::min<uint32_t>(8192u, out_sz), "u0");
+        out.resize(out_sz);
+        auto copy_safe_zero = [&](uint32_t addr, uint8_t *dst, uint32_t sz, const char *tag) {
+            uint32_t rs = 0, rsz = 0;
+            if (!addr || !region_of(addr, &rs, &rsz, nullptr) || addr < rs) {
+                (void)tag;
+                if (sz) std::memset(dst, 0, sz);
+                return;
+            }
+            const uint32_t av = (uint32_t)std::min<uint64_t>(sz, (uint64_t)rs + rsz - addr);
+            if (av) std::memcpy(dst, ptr<uint8_t>(addr), av);
+            if (av < sz) std::memset(dst + av, 0, sz - av);
+        };
+        uint32_t filled0 = 0;
+        if (!need0 && def_addr && def_sz) {
+            filled0 = std::min<uint32_t>(def_sz, out_sz);
+            copy_safe_zero(def_addr, out.data(), filled0, "def");
+        } else if (ubs[0]) {
+            filled0 = std::min<uint32_t>(8192u, out_sz);
+            copy_safe_zero(ubs[0], out.data(), filled0, "u0");
+        }
+        const uint32_t end0 = std::min<uint32_t>(base0, out_sz);
+        if (filled0 < end0) std::memset(out.data() + filled0, 0, end0 - filled0);
         for (uint32_t i = 1; i <= max_i; i++) {
-            if (!ubs[i]) continue;
-            const uint32_t sz = (i == max_i) ? tail_sz : 8192u;
             const uint32_t off = base0 + (i - 1) * 8192u;
             if (off >= out_sz) break;
-            copy_safe(ubs[i], out.data() + off, std::min<uint32_t>(sz, out_sz - off), "ui");
+            const uint32_t sz = std::min<uint32_t>((i == max_i) ? tail_sz : 8192u, out_sz - off);
+            if (!ubs[i]) {
+                std::memset(out.data() + off, 0, sz);
+                continue;
+            }
+            copy_safe_zero(ubs[i], out.data() + off, sz, "ui");
         }
+        (void)copy_safe;
         return true;
     };
-    {
-        static std::set<uint64_t> seen_vub;
-        uint64_t key = (uint64_t)vp->program ^ ((uint64_t)vsize << 32) ^ ((uint64_t)(c.vub[2] != 0) << 61) ^ ((uint64_t)(c.vub[3] != 0) << 62);
-        if (seen_vub.size() < 25 && (c.vub[1] || c.vub[2] || c.vub[3]) && seen_vub.insert(key).second) {
-            logf("ngsp vub: vp=%08x vsize=%u v0=%08x v1=%08x v2=%08x v3=%08x v4=%08x v5=%08x",
-                 vp->program, vsize, c.vub[0], c.vub[1], c.vub[2], c.vub[3], c.vub[4], c.vub[5]);
-        }
-    }
-    {
-        static std::set<uint32_t> seen_skin;
-        if (seen_skin.size() < 25 && !seen_skin.count(vp->program)) {
-            bool is_skin = false;
-            std::string pnames;
-            for (uint32_t i = 0; i < nparams && i < 16; i++) {
-                const uint32_t pp = gxp_param(vp->program, i);
-                if ((*ptr<uint8_t>(pp + 4) & 15) != 0) continue;
-                const char *nm = gstr(pp + rd32(pp));
-                pnames += std::string(pnames.empty() ? "" : ",") + nm;
-                if (std::strstr(nm, "Blend") || std::strstr(nm, "Weight") || std::strstr(nm, "Bone") || std::strstr(nm, "Index"))
-                    is_skin = true;
-            }
-            if (is_skin) {
-                seen_skin.insert(vp->program);
-                std::string as;
-                for (uint32_t a = 0; a < vp->attr_count && a < 8; a++) {
-                    const uint8_t *ad = &vp->attributes[8 * a];
-                    const uint32_t st = ad[0] | (ad[1] << 8), off = ad[2] | (ad[3] << 8), fmt = ad[4], comps = ad[5], reg = ad[6] | (ad[7] << 8);
-                    const uint32_t stride = st < vp->stream_count ? *reinterpret_cast<const uint16_t *>(&vp->streams[4 * st]) : 0;
-                    char b[64];
-                    std::snprintf(b, sizeof b, " [s%u+%u f%uc%u r%u st%u]", st, off, fmt, comps, reg, stride);
-                    as += b;
-                }
-                logf("ngsp skin: vp=%08x spv=%s vsize=%u raw=%zu v0=%08x v1=%08x v2=%08x v3=%08x in=%s attrs=%s",
-                     vp->program, spv_name(vp->program).c_str(), vsize, d.raw_attrs.size(),
-                     c.vub[0], c.vub[1], c.vub[2], c.vub[3], pnames.c_str(), as.c_str());
-            }
-        }
-    }
-        if (vp->program == 0x81b56c84u || vp->program == 0x81b5def0u) {
-        static std::set<uint32_t> seen_pair;
-        if (seen_pair.insert(vp->program).second) {
-            std::string ins;
-            uint32_t np = rd32(vp->program + 0x24);
-            for (uint32_t i = 0; i < np; i++) {
-                uint32_t pp = gxp_param(vp->program, i);
-                if ((*ptr<uint8_t>(pp + 4) & 15) == 0) {
-                    if (!ins.empty()) ins += ",";
-                    ins += gstr(pp + rd32(pp));
-                }
-            }
-            logf("ngsp target: vp=%08x spv=%s vsize=%u raw=%d in=%s",
-                 vp->program, spv_name(vp->program).c_str(), vsize, (int)d.raw_attrs.size(), ins.c_str());
-        }
-    }
     if (pack_ub(c.vuniform, vsize, c.vub, vmem_buf, uses_buffer0(vp->program), spv_max_mem_bytes(vs.get(), vp->program))) d.vert_mem = vmem_buf.data(), d.vert_mem_size = (uint32_t)vmem_buf.size();
     if (pack_ub(c.funiform, fsize, c.fub, fmem_buf, uses_buffer0(fp->program), spv_max_mem_bytes(fs.get(), fp->program))) d.frag_mem = fmem_buf.data(), d.frag_mem_size = (uint32_t)fmem_buf.size();
     d.vs = vs->data(), d.vs_size = (uint32_t)vs->size() * 4;
@@ -2216,7 +2183,7 @@ static void vk_draw_impl(Context &c, uint32_t prim, uint32_t itype, uint32_t ida
         std::shared_ptr<std::vector<uint32_t>> pfs;
         bool use = false;
         if (!mat) g_pbr_why[0]++;
-        else if (!pbr_blend_ok(d)) g_pbr_why[1]++, g_pbr_blends[d.blend]++;
+        else if (!pbr_blend_ok(d)) g_pbr_why[1]++;
         else if (!(pfs = spv_pbr_of(fp->program))) g_pbr_why[2]++;
         else if (!pbr::params(pbr_prog(vp->program).vi, ptr<float>(c.vuniform), vsize / 4, frame, d.pbr_params)) g_pbr_why[3]++;
         else use = true;
@@ -2246,314 +2213,6 @@ static void vk_draw_impl(Context &c, uint32_t prim, uint32_t itype, uint32_t ida
     pincel(d, fp->program, pincel_uniforms);
     const uint64_t t_p1 = now_ns();
     ultrawide(d, vp->program, c.vuniform, c.vuniform ? vsize : 0, uw_uniforms, text_copy);
-    if (static const bool ts = getenv("VITART_TOP_SHADERS") != nullptr; ts && vp && fp) {
-        const uint32_t cf = g_present_frame.load();
-        struct TsStat { uint32_t draws = 0, tex = 0, cull = 0; uint64_t verts = 0; };
-        static std::unordered_map<uint64_t, TsStat> g_ts;
-        static uint32_t g_ts_last = 0;
-        const uint64_t k = ((uint64_t)vp->program << 32) | fp->program;
-        auto &st = g_ts[k];
-        st.draws++; st.tex = (uint32_t)d.textures.size(); st.cull = (uint32_t)d.cull;
-        st.verts += d.index_count ? d.index_count : d.vertex_count;
-        if (cf - g_ts_last >= 300) {
-            g_ts_last = cf;
-            std::vector<std::pair<uint64_t, TsStat>> v(g_ts.begin(), g_ts.end());
-            std::sort(v.begin(), v.end(), [](const auto &a, const auto &b) { return a.second.verts > b.second.verts; });
-            logf("ngsp top_sh f=%u n=%zu", cf, v.size());
-            for (size_t i = 0; i < v.size() && i < 15; i++)
-                logf("  #%zu vp=%08x fp=%08x d=%u v=%llu tex=%u cull=%u",
-                     i + 1, (uint32_t)(v[i].first >> 32), (uint32_t)v[i].first,
-                     v[i].second.draws, (unsigned long long)v[i].second.verts,
-                     v[i].second.tex, v[i].second.cull);
-            g_ts.clear();
-        }
-    }
-    if (vp && vp->program == 0x81c32bbcu && fp && fp->program == 0x81c3299cu && !d.textures.empty()) {
-        auto bvs = spv_of(0x81a7abf8u), bfs = spv_of(0x81a7a0c8u);
-        if (bvs && bfs) {
-            static const float vid_attrs[24] = {
-                -1.f,  3.f, 0.f, 1.f,   3.f, -1.f, 0.f, 1.f,  -1.f, -1.f, 0.f, 1.f,
-                 0.f, -1.f, 0.f, 0.f,   2.f,  1.f, 0.f, 0.f,   0.f,  1.f, 0.f, 0.f,
-            };
-            static const uint16_t vid_idx[3] = {0, 1, 2};
-            d.vs = bvs->data(); d.vs_size = (uint32_t)bvs->size() * 4;
-            d.fs = bfs->data(); d.fs_size = (uint32_t)bfs->size() * 4;
-            d.raw_streams.clear(); d.raw_attrs.clear();
-            d.attr_count = 2; d.vertex_count = 3; d.attrs = vid_attrs;
-            d.index_data = vid_idx; d.index_size = 2; d.index_count = 3;
-            d.vertex_offset = 0; d.topology = 0; d.cull = 0;
-        }
-    }
-    {
-        const uint32_t cf = g_present_frame.load();
-        if (cf >= 1000) {
-            static uint32_t cs_f = 0, cs_last_tgt = 0xffffffffu;
-            static int cs_frames = 0, cs_d = 0, cs_seq = 0;
-            if (cs_frames < 3 && cf >= cs_f + 150) {
-                cs_f = cf; cs_frames++; cs_d = 0; cs_seq = 0; cs_last_tgt = 0xffffffffu;
-            }
-            if (cf == cs_f && cs_d < 48) {
-                cs_seq++;
-                const uint32_t rt0 = d.textures.empty() ? 0u : d.textures[0].target_addr;
-                const bool tgt_changed = (d.target_addr != cs_last_tgt);
-                const bool other_tgt = (d.target_addr != 0u && d.target_addr != 0xa0978000u);
-                const bool reads_rt = (rt0 != 0u && d.target_addr != 0xa0978000u);
-                if (tgt_changed || other_tgt || reads_rt) {
-                    cs_last_tgt = d.target_addr;
-                    cs_d++;
-                    logf("ngsp cs#%d.%02d(s%03d) f=%u tgt=0x%08x(%ux%u) ic=%u vp=0x%08x(%s) fp=0x%08x(%s) tex=%zu rt0=0x%08x vpe=%d hb=%d blend=%08x df=%u dw=%d cull=%u sten=%d",
-                         cs_frames, cs_d, cs_seq, cf, d.target_addr, d.target_w, d.target_h, d.index_count,
-                         vp ? vp->program : 0, vp ? spv_name(vp->program).c_str() : "?",
-                         fp ? fp->program : 0, fp ? spv_name(fp->program).c_str() : "?",
-                         d.textures.size(), rt0, (int)c.viewport_enable, (int)d.has_blend, d.blend,
-                         d.depth_func, (int)d.depth_write, d.cull, (int)d.stencil);
-                } else {
-                    cs_last_tgt = d.target_addr;
-                }
-            }
-        }
-    }
-    {
-        const uint32_t cf = g_present_frame.load();
-        if (cf >= 2000 && d.target_addr == 0xa0978000u && fp && vp) {
-            static std::set<uint64_t> seen_gnd;
-            static std::mutex gm;
-            const uint64_t key = ((uint64_t)vp->program << 32) | fp->program;
-            const std::lock_guard<std::mutex> l(gm);
-            if (seen_gnd.size() < 40 && seen_gnd.insert(key).second) {
-                const uint32_t rt0 = d.textures.empty() ? 0u : d.textures[0].target_addr;
-                logf("ngsp gnd#%02zu f=%u vp=0x%08x(%s) fp=0x%08x(%s) tex=%zu rt0=0x%08x hb=%d blend=%08x cull=%u sten=%d",
-                     seen_gnd.size(), cf, vp->program, spv_name(vp->program).c_str(),
-                     fp->program, spv_name(fp->program).c_str(),
-                     d.textures.size(), rt0, (int)d.has_blend, d.blend, d.cull, (int)d.stencil);
-            }
-        }
-    }
-    const uint64_t tg = now_ns();
-    g_t_pinc += t_p1 - t_p0, g_t_uw += tg - t_p1;
-    g_t_tex += tg - t_tex0;
-    if (static const uint32_t dbg = getenv("VITART_DBG_FP") ?
-        (uint32_t)strtoul(getenv("VITART_DBG_FP"), nullptr, 16) : 0;
-        dbg && fp->program == dbg) {
-        static int n0 = 0, n1 = 0, p0 = 0, p1 = 0;
-        bool want = false;
-        if (!d.has_blend) { if (p0 < 25 && (n0++ % 200) == 0) want = true, p0++; }
-        else { if (p1 < 15 && (n1++ % 10) == 0) want = true, p1++; }
-        if (want) {
-            std::string ts; char b[160];
-            for (const auto &t : d.textures) {
-                uint8_t r=0, g=0, bl=0, a=0;
-                if (t.rgba && t.width && t.height) {
-                    size_t o = ((size_t)(t.height/2)*t.width + t.width/2)*4;
-                    r=t.rgba[o]; g=t.rgba[o+1]; bl=t.rgba[o+2]; a=t.rgba[o+3];
-                }
-                uint32_t w4[4] = {};
-                uint32_t bi = t.binding;
-                if (bi < 16 && c.textures[bi]) {
-                    const void *src = c.tex_snap[bi]
-                        ? (const void *)c.tex_data[bi]
-                        : (const void *)ptr<uint32_t>(c.textures[bi]);
-                    std::memcpy(w4, src, 16);
-                }
-                const auto inf = gxmtex::describe(w4);
-                std::snprintf(b, sizeof b,
-                    " t%u(%ux%u,ty=%u,fmt=%08x,sw=%u,d=%08x,rgba=%u,%u,%u,%u)",
-                    bi, t.width, t.height, inf.type, inf.base,
-                    inf.swizzle, inf.data, r, g, bl, a);
-                ts += b;
-            }
-            uint32_t u0[20]={}, u1[4]={};
-            if (d.frag_mem && d.frag_mem_size >= 80)
-                std::memcpy(u0, d.frag_mem, 80);
-            if (d.frag_mem && d.frag_mem_size >= 8208)
-                std::memcpy(u1, (const uint8_t*)d.frag_mem + 8192, 16);
-            logf("dbg fp %08x hb=%d b=%08x fm=%u t=%s",
-                 dbg, (int)d.has_blend, d.blend, d.frag_mem_size, ts.c_str());
-            logf("  f0[0..9]=%08x %08x %08x %08x %08x %08x %08x %08x %08x %08x",
-                 u0[0],u0[1],u0[2],u0[3],u0[4],u0[5],u0[6],u0[7],u0[8],u0[9]);
-            logf("  f0[10..19]=%08x %08x %08x %08x %08x %08x %08x %08x %08x %08x",
-                 u0[10],u0[11],u0[12],u0[13],u0[14],u0[15],u0[16],u0[17],u0[18],u0[19]);
-            logf("  f1[0..3]=%08x %08x %08x %08x", u1[0],u1[1],u1[2],u1[3]);
-        }
-    }
-    // Dois lados com profundidade diferente no verso (sombras do SFxT: frente "menor ou igual", verso "maior ou
-    // igual"): o Vulkan tem uma função só, então a frente e o verso vão em dois desenhos, cada um descartando o outro lado.
-    {
-        static int n_dbg = 0, nv_off = 0, n_menu = 0, n_ch1 = 0;
-        const bool log_draw = (n_dbg < 10);
-        const bool log_vpoff = (!c.viewport_enable && nv_off < 8);
-        const bool log_menu = (g_present_frame.load() >= 1300 && g_present_frame.load() < 2000 && n_menu < 15);
-        const bool log_ch1 = (g_present_frame.load() >= 2500 && n_ch1 < 15);
-        if (log_draw || log_vpoff || log_menu || log_ch1) {
-            if (log_draw) n_dbg++;
-            if (log_vpoff) nv_off++;
-            if (log_menu) n_menu++;
-            if (log_ch1) n_ch1++;
-            float v0[4] = {}, v1[4] = {}, v2[4] = {};
-            if (d.raw_streams.size() && c.streams[0]) {
-                const uint32_t st = d.raw_streams[0].stride;
-                const uint8_t *p = ptr<uint8_t>(c.streams[0]);
-                if (p && st >= 12) {
-                    std::memcpy(v0, p, std::min(st, 16u));
-                    std::memcpy(v1, p + st, std::min(st, 16u));
-                    std::memcpy(v2, p + st * 2, std::min(st, 16u));
-                }
-            }
-                    float fu0 = 0, fu1 = 0, fu2 = 0, fu3 = 0;
-            if (d.frag_uniforms && d.frag_uniforms_size >= 16) {
-                const float *fu = reinterpret_cast<const float *>(d.frag_uniforms);
-                fu0 = fu[0]; fu1 = fu[1]; fu2 = fu[2]; fu3 = fu[3];
-            }
-            if (fp->program == 0x81a7a500u)
-                logf("ngsp 81a7a500 fu=(%.2f,%.2f,%.2f,%.2f) clip=%u(%u,%u,%u,%u)", fu0, fu1, fu2, fu3, d.clip_mode, d.clip[0], d.clip[1], d.clip[2], d.clip[3]);
-    const char *tag = log_ch1 ? "ch1" : (log_menu ? "menu" : (log_vpoff ? "vp_off" : "draw"));
-            const int idx = log_ch1 ? n_ch1 : (log_menu ? n_menu : (log_vpoff ? nv_off : n_dbg));
-            logf("ngsp spv#%d: vp=%s fp=%s", idx, spv_name(vp->program).c_str(), spv_name(fp->program).c_str());
-            logf("ngsp %s#%d: tgt=0x%08x(%ux%u) vp=0x%08x fp=0x%08x df=%u dw=%d cull=%u sten=%d(%u) hb=%d blend=%08x tex=%zu vps=(%.1f,%.1f,%.1f,%.1f) v0=(%.2f,%.2f,%.2f,%.2f) v1=(%.2f,%.2f,%.2f,%.2f)",
-                 tag, idx, d.target_addr, d.target_w, d.target_h, vp->program, fp->program,
-                 d.depth_func, (int)d.depth_write, d.cull, (int)d.stencil, d.front.func,
-                 (int)d.has_blend, d.blend, d.textures.size(),
-                 d.vps[0], d.vps[1], d.vps[2], d.vps[3],
-                 v0[0], v0[1], v0[2], v0[3], v1[0], v1[1], v1[2], v1[3]);
-        }
-    }
-    if (fp && (fp->program == 0x81a7a500u || fp->program == 0x81c330a0u || fp->program == 0x81a7a0c8u)) {
-        static int nf = 0;
-        if (nf++ < 24) {
-            float fu[4] = {};
-            if (d.frag_uniforms && d.frag_uniforms_size >= 16)
-                std::memcpy(fu, d.frag_uniforms, 16);
-            logf("ngsp shader_fu fp=0x%08x tgt=0x%08x tex=%zu hb=%d blend=%08x fu=(%.3f,%.3f,%.3f,%.3f) clip=%u(%u,%u,%u,%u)",
-                 fp->program, d.target_addr, d.textures.size(), (int)d.has_blend, d.blend,
-                 fu[0], fu[1], fu[2], fu[3], d.clip_mode, d.clip[0], d.clip[1], d.clip[2], d.clip[3]);
-        }
-    }
-    {
-        static int nv = 0, nf2 = 0;
-        for (size_t ti = 0; ti < d.textures.size(); ti++) {
-            const auto &t = d.textures[ti];
-            const uint32_t saddr = (uint32_t)(t.slot >> 32);
-            const bool is_vid = (saddr >= 0x90e40000u && saddr < 0x91140000u);
-            const bool is_bl = (fp && (fp->program == 0x81a7a0c8u || fp->program == 0x81c330a0u) && nf2 < 12);
-            if ((is_vid && nv < 20) || is_bl) {
-                if (is_vid) nv++; else nf2++;
-                const size_t cidx = ((size_t)(t.height / 2) * t.width + t.width / 2) * 4;
-                const uint8_t *px = (t.rgba && cidx + 3 < (size_t)t.width * t.height * 4) ? t.rgba + cidx : nullptr;
-                logf("ngsp vtrace %s: tgt=0x%08x(%ux%u) vp=0x%08x(%s) fp=0x%08x(%s) ti=%zu bind=%u rt=0x%08x slot=0x%08x %ux%u hb=%d blend=%08x df=%u cull=%u sten=%d mid=(%u,%u,%u,%u)",
-                     is_vid ? "VID" : "BLIT", d.target_addr, d.target_w, d.target_h,
-                     vp ? vp->program : 0, vp ? spv_name(vp->program).c_str() : "?",
-                     fp ? fp->program : 0, fp ? spv_name(fp->program).c_str() : "?",
-                     ti, t.binding, t.target_addr, saddr,
-                     t.width, t.height, (int)d.has_blend, d.blend, d.depth_func, d.cull, (int)d.stencil,
-                     px ? px[0] : 0, px ? px[1] : 0, px ? px[2] : 0, px ? px[3] : 0);
-                if (is_vid && nv <= 5) {
-                    float v0[4] = {}, v1[4] = {}, v2[4] = {}, fu[4] = {}, vu[4] = {};
-                    if (!d.raw_streams.empty() && d.raw_streams[0].data && d.raw_streams[0].stride >= 12) {
-                        const uint8_t *p0 = (const uint8_t *)d.raw_streams[0].data;
-                        const uint32_t st = d.raw_streams[0].stride;
-                        std::memcpy(v0, p0, std::min<uint32_t>(16, st));
-                        std::memcpy(v1, p0 + st, std::min<uint32_t>(16, st));
-                        std::memcpy(v2, p0 + st * 2, std::min<uint32_t>(16, st));
-                    }
-                    if (d.frag_uniforms && d.frag_uniforms_size >= 16) std::memcpy(fu, d.frag_uniforms, 16);
-                    if (d.vert_uniforms && d.vert_uniforms_size >= 16) std::memcpy(vu, d.vert_uniforms, 16);
-                    logf("ngsp vgeom#%d: idx=%u vc=%u st=%u raw=%zu vps=(%.1f,%.1f,%.1f,%.1f) clip=%u(%u,%u,%u,%u) v0=(%.2f,%.2f,%.2f,%.2f) v1=(%.2f,%.2f,%.2f,%.2f) v2=(%.2f,%.2f,%.2f,%.2f) vu=(%.2f,%.2f,%.2f,%.2f) fu=(%.2f,%.2f,%.2f,%.2f)",
-                         nv, d.index_count, d.vertex_count,
-                         d.raw_streams.empty() ? 0u : d.raw_streams[0].stride, d.raw_attrs.size(),
-                         d.vps[0], d.vps[1], d.vps[2], d.vps[3],
-                         d.clip_mode, d.clip[0], d.clip[1], d.clip[2], d.clip[3],
-                         v0[0], v0[1], v0[2], v0[3], v1[0], v1[1], v1[2], v1[3], v2[0], v2[1], v2[2], v2[3],
-                         vu[0], vu[1], vu[2], vu[3], fu[0], fu[1], fu[2], fu[3]);
-                }
-            }
-        }
-    }
-    {
-        static int ng = 0;
-        const uint32_t fpa = fp ? fp->program : 0;
-        const bool is_g = (fpa == 0x81acebfcu || fpa == 0x81acf62cu || fpa == 0x81b097e4u || fpa == 0x81acf384u || fpa == 0x81b09d74u);
-        if (is_g && g_present_frame.load() >= 1500 && ng < 20) {
-            ng++;
-            std::string ts;
-            for (size_t i = 0; i < d.textures.size() && i < 3; i++) {
-                const auto &t = d.textures[i];
-                const size_t cidx = ((size_t)(t.height / 2) * t.width + t.width / 2) * 4;
-                const uint8_t *px = (t.rgba && cidx + 3 < (size_t)t.width * t.height * 4) ? t.rgba + cidx : nullptr;
-                char buf[96];
-                snprintf(buf, sizeof buf, " t%u(rt=%x %ux%u mid=%u,%u,%u,%u)", t.binding, t.target_addr, t.width, t.height,
-                         px ? px[0] : 0, px ? px[1] : 0, px ? px[2] : 0, px ? px[3] : 0);
-                ts += buf;
-            }
-            std::string as;
-            for (size_t i = 0; i < d.raw_attrs.size() && i < 5; i++) {
-                const auto &ra = d.raw_attrs[i];
-                char buf[48];
-                snprintf(buf, sizeof buf, " [loc%u f%uc%u]", ra.location, ra.fmt, ra.comps);
-                as += buf;
-            }
-            logf("ngsp gtex#%d vp=%08x fp=%08x ic=%u hb=%d%s%s", ng, vp ? vp->program : 0, fpa, d.index_count, (int)d.has_blend, ts.c_str(), as.c_str());
-        }
-    }
-    const uint32_t bfunc = (c.back_depth_func >> 22) & 7;
-    const bool bwrite = c.back_depth_write == 0;
-    {
-        static int ng_dbg = 0;
-        if (ng_dbg < 10) {
-            ng_dbg++;
-            float v0[4] = {}, v1[4] = {}, v2[4] = {};
-            if (!d.raw_streams.empty() && d.raw_streams[0].data && d.raw_streams[0].stride >= 12) {
-                const uint8_t *p0 = (const uint8_t *)d.raw_streams[0].data;
-                std::memcpy(v0, p0, std::min<uint32_t>(16, d.raw_streams[0].stride));
-                if (d.vertex_count > 1) std::memcpy(v1, p0 + d.raw_streams[0].stride, std::min<uint32_t>(16, d.raw_streams[0].stride));
-                if (d.vertex_count > 2) std::memcpy(v2, p0 + 2 * d.raw_streams[0].stride, std::min<uint32_t>(16, d.raw_streams[0].stride));
-            } else if (attrs.size() >= 12) {
-                std::memcpy(v0, &attrs[0], 16);
-                std::memcpy(v1, &attrs[4], 16);
-                std::memcpy(v2, &attrs[8], 16);
-            }
-            logf("ngsp draw#%d: tgt=0x%08x vp=0x%08x fp=0x%08x hb=%d blend=%08x raw=%zu v0=(%.2f,%.2f,%.2f,%.2f) v1=(%.2f,%.2f,%.2f,%.2f) v2=(%.2f,%.2f,%.2f,%.2f)",
-                 ng_dbg, d.target_addr, vp->program, fp->program, (int)d.has_blend, d.blend, d.raw_attrs.size(),
-                 v0[0], v0[1], v0[2], v0[3], v1[0], v1[1], v1[2], v1[3], v2[0], v2[1], v2[2], v2[3]);
-        }
-    }
-    if (vp->program == 0x81c34648u && fp->program == 0x81c344bcu) {
-        static int dl = 0;
-        static uint32_t lastf = 0;
-        const uint32_t fn = g_present_frame.load();
-        if (dl < 6 && fn - lastf >= 20) {
-            lastf = fn; dl++;
-            const float *uf = (d.vert_uniforms && d.vert_uniforms_size >= 32) ? reinterpret_cast<const float *>(d.vert_uniforms) : nullptr;
-            const uint32_t *uu = (d.vert_uniforms && d.vert_uniforms_size >= 32) ? reinterpret_cast<const uint32_t *>(d.vert_uniforms) : nullptr;
-            const gvk::Texture *t0 = d.textures.size() > 0 ? &d.textures[0] : nullptr;
-            const gvk::Texture *t1 = d.textures.size() > 1 ? &d.textures[1] : nullptr;
-            logf("ngsp dof_uni f=%u tgt=%08x(%ux%u) vsz=%u u=[%.5g,%.5g,%.5g,%.5g | %08x,%08x,%08x,%08x] vz=(%.4f,%.4f) t0=%08x(d=%d %ux%u f=%u/%u/%u) t1=%08x(%ux%u) b=%08x",
-                 fn, d.target_addr, d.target_w, d.target_h, d.vert_uniforms_size,
-                 uf?uf[0]:0, uf?uf[1]:0, uf?uf[2]:0, uf?uf[3]:0,
-                 uu?uu[4]:0, uu?uu[5]:0, uu?uu[6]:0, uu?uu[7]:0,
-                 d.vps[4], d.vps[5],
-                 t0?t0->target_addr:0, t0?(int)t0->depth:0, t0?t0->width:0, t0?t0->height:0, t0?t0->min:0, t0?t0->mag:0, t0?t0->mip_filter:0,
-                 t1?t1->target_addr:0, t1?t1->width:0, t1?t1->height:0, d.blend);
-        }
-    }
-    if (d.target_addr == 0xa0978000u && d.index_count >= 12 && !d.textures.empty()) {
-        const uint32_t fn = g_present_frame.load();
-        if (fn >= 1500) {
-            static std::set<uint64_t> seen_gnd;
-            uint32_t rt0 = 0, rt_mask = 0;
-            for (size_t i = 0; i < d.textures.size() && i < 8; i++) {
-                if (d.textures[i].target_addr) {
-                    rt_mask |= (1u << i);
-                    if (!rt0) rt0 = d.textures[i].target_addr;
-                }
-            }
-            const uint64_t key = ((uint64_t)vp->program << 32) ^ (uint64_t)fp->program ^ ((uint64_t)rt_mask << 16) ^ (uint64_t)d.blend;
-            if (seen_gnd.size() < 60 && seen_gnd.insert(key).second) {
-                logf("ngsp gnd#%zu f=%u vp=%08x fp=%08x ic=%u tex=%zu rtm=%02x rt0=%08x hb=%d b=%08x df=%u dw=%d",
-                     seen_gnd.size(), fn, vp->program, fp->program, d.index_count,
-                     d.textures.size(), rt_mask, rt0, (int)d.has_blend, d.blend, d.depth_func, (int)d.depth_write);
-            }
-        }
-    }
     static const char *skip_fp = getenv("VITART_SKIP_FP");
     if (skip_fp && *skip_fp && fp && spv_name(fp->program) == skip_fp)
         return;
@@ -2647,9 +2306,6 @@ static void hitch_tick() {
         if (log_detalhado()) logf("vitart: PBR recusado: sem material %llu, blend %llu, sem variante %llu, sem perspectiva %llu",
              (unsigned long long)g_pbr_why[0], (unsigned long long)g_pbr_why[1], (unsigned long long)g_pbr_why[2],
              (unsigned long long)g_pbr_why[3]);
-        for (auto &[b, n] : g_pbr_blends)
-            if (n > 1000) logf("vitart:   blend recusado 0x%08x: %llu desenhos", b, (unsigned long long)n);
-        g_pbr_blends.clear();
         g_pbr_why[0] = g_pbr_why[1] = g_pbr_why[2] = g_pbr_why[3] = 0;
         {
             uint32_t ps[6];
@@ -2804,14 +2460,6 @@ void gxm_present(uint32_t fb) {
     if (!gvk::is_target(fb)) {
         static int warned = 0;
         if (warned++ < 3) logf("vitart: apresentar 0x%08x: não é alvo de nenhuma cena", fb);
-    }
-    {
-        static int ng_p = 0;
-        if (ng_p < 5) {
-            ng_p++;
-    if (g_present_frame.load() >= 1300) { static int mp = 0; if (mp++ < 15) logf("ngsp menu_present#%d: frame=%u", mp, g_present_frame.load()); }
-            logf("ngsp present#%d: fb=0x%08x", ng_p, fb);
-        }
     }
     const uint64_t tp = now_ns();
     if (vid) gvk::set_video_frame(vf, vw, vh);
@@ -3702,12 +3350,6 @@ VT_HLE(sceGxmSetPrecomputedVertexState) {
                     c->vub[i] = rd32(mem + 4 * i);
                 }
                 c->vuniform = c->vub[0];
-                static int logged = 0;
-                if (logged < 3) {
-                    logged++;
-                    logf("ngsp prevs: v0=%08x v1=%08x v2=%08x v3=%08x",
-                         c->vub[0], c->vub[1], c->vub[2], c->vub[3]);
-                }
             }
         }
     }
@@ -3911,16 +3553,12 @@ VT_HLE(sceGxmSetFrontFragmentProgramEnable) {
     if (auto c = context_of(arg(ctx, 0))) {
         const uint32_t mode = arg(ctx, 1);
         c->front_frag_enable = (mode == 0);
-        static int n = 0;
-        if (n < 10) { n++; logf("ngsp SetFrontFragEnable: 0x%x", mode); }
     }
 }
 VT_HLE(sceGxmSetViewportEnable) {
     if (auto c = context_of(arg(ctx, 0))) {
         const uint32_t mode = arg(ctx, 1);
         c->viewport_enable = (mode != 0);
-        static int n = 0;
-        if (n < 12) { n++; logf("ngsp SetViewportEnable: 0x%x", mode); }
     }
 }
 VT_HLE(sceGxmSetBackFragmentProgramEnable) {}
@@ -3942,11 +3580,6 @@ VT_HLE(sceGxmSetRegionClip) {
         c->clip[1] = arg(ctx, 3);
         c->clip[2] = arg(ctx, 4);
         c->clip[3] = arg(ctx, 5);
-        static int n = 0;
-        if (n < 20) {
-            n++;
-            logf("ngsp RegionClip: mode=%u (%u,%u)-(%u,%u)", c->clip_mode, c->clip[0], c->clip[1], c->clip[2], c->clip[3]);
-        }
     }
 }
 VT_HLE(sceGxmSetFrontPointLineWidth) {}
