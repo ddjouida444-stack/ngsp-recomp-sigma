@@ -2505,6 +2505,9 @@ static void vk_draw_impl(Context &c, uint32_t prim, uint32_t itype, uint32_t ida
             }
         }
     }
+    static const char *skip_fp = getenv("VITART_SKIP_FP");
+    if (skip_fp && *skip_fp && fp && spv_name(fp->program) == skip_fp)
+        return;
     static const bool log_agua = getenv("VITART_LOG_AGUA") != nullptr;
     if (log_agua && vp && fp) {
         static std::set<std::array<uint32_t, 3>> seen;
