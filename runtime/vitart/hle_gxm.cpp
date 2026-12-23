@@ -1988,8 +1988,8 @@ static void vk_draw_impl(Context &c, uint32_t prim, uint32_t itype, uint32_t ida
                  vp->program, spv_name(vp->program).c_str(), vsize, (int)d.raw_attrs.size(), ins.c_str());
         }
     }
-    if (pack_ub(c.vuniform, vsize, c.vub, vmem_buf, uses_buffer0(vp->program), spv_max_mem_bytes(vs, vp->program))) d.vert_mem = vmem_buf.data(), d.vert_mem_size = (uint32_t)vmem_buf.size();
-    if (pack_ub(c.funiform, fsize, c.fub, fmem_buf, uses_buffer0(fp->program), spv_max_mem_bytes(fs, fp->program))) d.frag_mem = fmem_buf.data(), d.frag_mem_size = (uint32_t)fmem_buf.size();
+    if (pack_ub(c.vuniform, vsize, c.vub, vmem_buf, uses_buffer0(vp->program), spv_max_mem_bytes(vs.get(), vp->program))) d.vert_mem = vmem_buf.data(), d.vert_mem_size = (uint32_t)vmem_buf.size();
+    if (pack_ub(c.funiform, fsize, c.fub, fmem_buf, uses_buffer0(fp->program), spv_max_mem_bytes(fs.get(), fp->program))) d.frag_mem = fmem_buf.data(), d.frag_mem_size = (uint32_t)fmem_buf.size();
     d.vs = vs->data(), d.vs_size = (uint32_t)vs->size() * 4;
     d.fs = fs->data(), d.fs_size = (uint32_t)fs->size() * 4;
     const PbrProgInfo &pinfo_f = pbr_prog(fp->program);
