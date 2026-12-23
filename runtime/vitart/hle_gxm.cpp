@@ -1866,7 +1866,38 @@ static void vk_draw_impl(Context &c, uint32_t prim, uint32_t itype, uint32_t ida
     if (c.vuniform && vsize) d.vert_uniforms = ptr<uint8_t>(c.vuniform), d.vert_uniforms_size = vsize;
     if (c.funiform && fsize) d.frag_uniforms = ptr<uint8_t>(c.funiform), d.frag_uniforms_size = fsize;
     static thread_local std::vector<uint8_t> vmem_buf, fmem_buf;
-    auto pack_ub = [&](uint32_t def_addr, uint32_t def_sz, const uint32_t *ubs, std::vector<uint8_t> &out, bool need0) -> bool {
+    auto spv_max_mem_bytes = [](const std::vector<uint32_t> *spv, uint32_t prog) -> uint32_t {
+        if (!spv || spv->size() < 6) return 0;
+        static std::unordered_map<uint32_t, uint32_t> cache;
+        auto it = cache.find(prog);
+        if (it != cache.end()) return it->second;
+        const uint32_t *w = spv->data();
+        const size_t n = spv->size();
+        uint32_t mem_var = 0;
+        int64_t max_idx = -1;
+        bool dynamic = false;
+        std::unordered_map<uint32_t, uint32_t> consts;
+        for (size_t i = 5; i < n; ) {
+            const uint32_t wc = w[i] >> 16, op = w[i] & 0xFFFFu;
+            if (!wc || i + wc > n) break;
+            if (op == 5 && wc >= 3) {
+                const char *nm = reinterpret_cast<const char *>(&w[i + 2]);
+                if (nm[0]=='m' && nm[1]=='e' && nm[2]=='m' && nm[3]=='o' && nm[4]=='r' && nm[5]=='y' && nm[6]==0)
+                    mem_var = w[i + 1];
+            } else if (op == 43 && wc == 4) {
+                consts[w[i + 2]] = w[i + 3];
+            } else if (op == 65 && wc >= 5 && mem_var && w[i + 3] == mem_var) {
+                auto ci = consts.find(w[i + 5]);
+                if (ci == consts.end()) { dynamic = true; break; }
+                if ((int64_t)ci->second > max_idx) max_idx = ci->second;
+            }
+            i += wc;
+        }
+        uint32_t res = (dynamic || max_idx < 0) ? 0u : (uint32_t)((max_idx + 1) * 4);
+        cache[prog] = res;
+        return res;
+    };
+    auto pack_ub = [&](uint32_t def_addr, uint32_t def_sz, const uint32_t *ubs, std::vector<uint8_t> &out, bool need0, uint32_t cap) -> bool {
         need0 = need0 && ubs[0] && ubs[0] != def_addr;
         auto copy_safe = [&](uint32_t addr, uint8_t *dst, uint32_t sz, const char *tag) {
             uint32_t rs = 0, rsz = 0;
@@ -1889,13 +1920,17 @@ static void vk_draw_impl(Context &c, uint32_t prim, uint32_t itype, uint32_t ida
         uint32_t rs = 0, rsz = 0;
         const uint32_t tail_sz = (max_i && ubs[max_i] && region_of(ubs[max_i], &rs, &rsz, nullptr) &&
                                   (uint64_t)ubs[max_i] + 32768u <= (uint64_t)rs + rsz) ? 32768u : 8192u;
-        out.assign(base0 + (max_i ? (max_i - 1) * 8192u + tail_sz : 0), 0);
-        if (!need0 && def_addr && def_sz) copy_safe(def_addr, out.data(), std::min<uint32_t>(def_sz, 8192u), "def");
-        else if (ubs[0]) copy_safe(ubs[0], out.data(), 8192u, "u0");
+        uint32_t full_sz = base0 + (max_i ? (max_i - 1) * 8192u + tail_sz : 0);
+        uint32_t out_sz = (cap && cap < full_sz) ? cap : full_sz;
+        out.assign(out_sz, 0);
+        if (!need0 && def_addr && def_sz) copy_safe(def_addr, out.data(), std::min<uint32_t>(def_sz, out_sz), "def");
+        else if (ubs[0]) copy_safe(ubs[0], out.data(), std::min<uint32_t>(8192u, out_sz), "u0");
         for (uint32_t i = 1; i <= max_i; i++) {
             if (!ubs[i]) continue;
             const uint32_t sz = (i == max_i) ? tail_sz : 8192u;
-            copy_safe(ubs[i], out.data() + base0 + (i - 1) * 8192u, sz, "ui");
+            const uint32_t off = base0 + (i - 1) * 8192u;
+            if (off >= out_sz) break;
+            copy_safe(ubs[i], out.data() + off, std::min<uint32_t>(sz, out_sz - off), "ui");
         }
         return true;
     };
@@ -1953,8 +1988,8 @@ static void vk_draw_impl(Context &c, uint32_t prim, uint32_t itype, uint32_t ida
                  vp->program, spv_name(vp->program).c_str(), vsize, (int)d.raw_attrs.size(), ins.c_str());
         }
     }
-    if (pack_ub(c.vuniform, vsize, c.vub, vmem_buf, uses_buffer0(vp->program))) d.vert_mem = vmem_buf.data(), d.vert_mem_size = (uint32_t)vmem_buf.size();
-    if (pack_ub(c.funiform, fsize, c.fub, fmem_buf, uses_buffer0(fp->program))) d.frag_mem = fmem_buf.data(), d.frag_mem_size = (uint32_t)fmem_buf.size();
+    if (pack_ub(c.vuniform, vsize, c.vub, vmem_buf, uses_buffer0(vp->program), spv_max_mem_bytes(vs, vp->program))) d.vert_mem = vmem_buf.data(), d.vert_mem_size = (uint32_t)vmem_buf.size();
+    if (pack_ub(c.funiform, fsize, c.fub, fmem_buf, uses_buffer0(fp->program), spv_max_mem_bytes(fs, fp->program))) d.frag_mem = fmem_buf.data(), d.frag_mem_size = (uint32_t)fmem_buf.size();
     d.vs = vs->data(), d.vs_size = (uint32_t)vs->size() * 4;
     d.fs = fs->data(), d.fs_size = (uint32_t)fs->size() * 4;
     const PbrProgInfo &pinfo_f = pbr_prog(fp->program);
