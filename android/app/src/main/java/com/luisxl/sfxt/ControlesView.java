@@ -68,6 +68,7 @@ final class ControlesView extends View {
         final String assetKey;   // PNG base name (without .png)
 
         float dx, dy;            // current offset in dp from anchor
+        float nodeScale = 1.0f;  // independent PPSSPP-style scale per button/cluster
         boolean pressed;
         int dpadMask;            // bits: 1=UP, 2=RIGHT, 4=DOWN, 8=LEFT
         int faceMask;            // bits: 1=TRI, 2=CIR, 4=CROSS, 8=SQ
@@ -135,13 +136,24 @@ final class ControlesView extends View {
     private Bitmap fundoPrevia = null;
     private boolean controleFisico = false;
     private boolean menuAberto = false;
+    private boolean cheatsSubmenu = false;
     private boolean editando = false;
+    private boolean editResizeMode = false; // false = Move, true = Resize (PPSSPP-style)
     private int menuSel = 0;
 
-    // Edit drag state
+    // Cheats bitmask (PCSE00021 v1.00)
+    // bit 0 (0x1): Infinite Health | bit 1 (0x2): Infinite Ninpo/Ki | bit 2 (0x4): Infinite Essence
+    private static final int CHEAT_HP = 0x1;
+    private static final int CHEAT_KI = 0x2;
+    private static final int CHEAT_ESSENCE = 0x4;
+    private int cheatMask = 0;
+
+    // Edit drag/resize state
     private int editPointerId = -1;
     private Nodo editNodo = null;
+    private Nodo selectedNodo = null;
     private float editOffX, editOffY;
+    private float resizeStartX, resizeStartScale = 1.0f;
     private final Deque<String> undoStack = new ArrayDeque<>();
 
     // Output state
@@ -166,6 +178,9 @@ final class ControlesView extends View {
     private final RectF bannerDone = new RectF();
     private final RectF bannerUndo = new RectF();
     private final RectF bannerReset = new RectF();
+    private final RectF bannerMode = new RectF();
+    private final RectF bannerSizeMinus = new RectF();
+    private final RectF bannerSizePlus = new RectF();
 
     // Invisible camera touch visual hint (subtle ring only when actively dragging)
     private boolean camActive = false;
@@ -208,10 +223,15 @@ final class ControlesView extends View {
     private static final int M_CAM_SENS = 6;
     private static final int M_VIBRATE = 7;
     private static final int M_HIDE = 8;
-    private static final int M_GRAPHICS = 9;
-    private static final int M_RESET = 10;
-    private static final int M_LAUNCHER = 11;
-    private static final int M_QUIT = 12;
+    private static final int M_CHEATS = 9;
+    private static final int M_GRAPHICS = 10;
+    private static final int M_RESET = 11;
+    private static final int M_LAUNCHER = 12;
+    private static final int M_QUIT = 13;
+    private static final int M_CH_BACK = 100;
+    private static final int M_CH_HP = 101;
+    private static final int M_CH_KI = 102;
+    private static final int M_CH_ESSENCE = 103;
 
     ControlesView(Context ctx, Saida saida) {
         super(ctx);
@@ -265,6 +285,7 @@ final class ControlesView extends View {
             return;
         }
         menuAberto = !menuAberto;
+        cheatsSubmenu = false;
         if (menuAberto) {
             soltarTudo();
             menuSel = 0;
@@ -280,7 +301,12 @@ final class ControlesView extends View {
             return true;
         }
         if (menuAberto) {
-            menuAberto = false;
+            if (cheatsSubmenu) {
+                cheatsSubmenu = false;
+                menuSel = 0;
+            } else {
+                menuAberto = false;
+            }
             invalidate();
             return true;
         }
@@ -345,9 +371,9 @@ final class ControlesView extends View {
     private void criarNodos() {
         nodos.clear();
         // Top shoulder & gear
-        nodos.add(new Nodo("l1",     Tipo.BTN,          L1,                 GLOW_SILVER, 0, 0,  76,  32, 54, 20, "btn_l"));
+        nodos.add(new Nodo("l1",     Tipo.BTN,          L2,                 GLOW_SILVER, 0, 0,  76,  32, 54, 20, "btn_l"));
         nodos.add(new Nodo("gear",   Tipo.GEAR,         0,                  GLOW_SILVER, 1, 0,   0,  32, 34, 19, "btn_gear"));
-        nodos.add(new Nodo("r1",     Tipo.BTN,          R1,                 GLOW_SILVER, 2, 0,  76,  32, 54, 20, "btn_r"));
+        nodos.add(new Nodo("r1",     Tipo.BTN,          R2,                 GLOW_SILVER, 2, 0,  76,  32, 54, 20, "btn_r"));
 
         // Linked D-Pad cluster (left middle)
         nodos.add(new Nodo("dpad",   Tipo.DPAD_CLUSTER, 0,                  GLOW_DPAD,   0, 1,  86, -24, 62, 62, null));
@@ -390,6 +416,10 @@ final class ControlesView extends View {
         else n.dy = (H - y) / dp;
     }
 
+    private float sc(Nodo n) {
+        return escala * n.nodeScale;
+    }
+
     private float clamp(float v, float lo, float hi) {
         return Math.max(lo, Math.min(hi, v));
     }
@@ -400,7 +430,7 @@ final class ControlesView extends View {
         StringBuilder sb = new StringBuilder();
         for (Nodo n : nodos) {
             if (sb.length() > 0) sb.append(';');
-            sb.append(n.id).append(',').append(n.dx).append(',').append(n.dy);
+            sb.append(n.id).append(',').append(n.dx).append(',').append(n.dy).append(',').append(n.nodeScale);
         }
         return sb.toString();
     }
@@ -410,12 +440,15 @@ final class ControlesView extends View {
         String[] parts = data.split(";");
         for (String p : parts) {
             String[] kv = p.split(",");
-            if (kv.length != 3) continue;
+            if (kv.length < 3) continue;
             for (Nodo n : nodos) {
                 if (n.id.equals(kv[0])) {
                     try {
                         n.dx = Float.parseFloat(kv[1]);
                         n.dy = Float.parseFloat(kv[2]);
+                        if (kv.length >= 4) {
+                            n.nodeScale = clamp(Float.parseFloat(kv[3]), 0.55f, 1.85f);
+                        }
                     } catch (NumberFormatException ignored) {}
                 }
             }
@@ -430,7 +463,9 @@ final class ControlesView extends View {
         camSens = clamp(prefs.getFloat("camSens", 1.35f), 0.50f, 2.50f);
         vibrar = prefs.getBoolean("vibrar", true);
         escondidos = prefs.getBoolean("escondidos", false);
+        cheatMask = prefs.getInt("cheatMask", 0);
         restaurarPosicoes(prefs.getString("posicoes", null));
+        notificarCheats();
     }
 
     private void salvarPrefs() {
@@ -442,6 +477,7 @@ final class ControlesView extends View {
                 .putFloat("camSens", camSens)
                 .putBoolean("vibrar", vibrar)
                 .putBoolean("escondidos", escondidos)
+                .putInt("cheatMask", cheatMask)
                 .putString("posicoes", serializarPosicoes())
                 .apply();
     }
@@ -451,6 +487,7 @@ final class ControlesView extends View {
         for (Nodo n : nodos) {
             n.dx = n.dx0;
             n.dy = n.dy0;
+            n.nodeScale = 1.0f;
         }
         opacidade = 0.85f;
         escala = 1.00f;
@@ -530,22 +567,30 @@ final class ControlesView extends View {
     private void desenharNodo(Canvas c, Nodo n, int alpha) {
         float x = cx(n);
         float y = cy(n);
+        float sNode = sc(n);
 
         if (editando) {
+            boolean isSel = (editNodo == n) || (editResizeMode && selectedNodo == n);
             float r = (n.tipo == Tipo.DPAD_CLUSTER || n.tipo == Tipo.FACE_CLUSTER || n.tipo == Tipo.STICK)
-                    ? n.w0 * dp * escala * (n.tipo == Tipo.DPAD_CLUSTER ? Math.max(1f, dpadGap)
+                    ? n.w0 * dp * sNode * (n.tipo == Tipo.DPAD_CLUSTER ? Math.max(1f, dpadGap)
                         : n.tipo == Tipo.FACE_CLUSTER ? Math.max(1f, faceGap) : 1f)
-                    : Math.max(n.w0, n.h0) * dp * escala * 1.1f;
+                    : Math.max(n.w0, n.h0) * dp * sNode * 1.1f;
             pStroke.setStyle(Paint.Style.STROKE);
-            pStroke.setStrokeWidth(1.5f * dp);
-            pStroke.setColor(editNodo == n ? 0xFFFFCA28 : 0x88FFFFFF);
+            pStroke.setStrokeWidth(isSel ? 2.2f * dp : 1.4f * dp);
+            pStroke.setColor(isSel ? (editResizeMode ? 0xFFFF4A4A : 0xFFFFCA28) : 0x77FFFFFF);
             if (n.tipo == Tipo.BTN || n.tipo == Tipo.GEAR) {
-                float hw = n.w0 * dp * escala * 1.08f;
-                float hh = n.h0 * dp * escala * 1.12f;
+                float hw = n.w0 * dp * sNode * 1.08f;
+                float hh = n.h0 * dp * sNode * 1.12f;
                 tmpRect.set(x - hw, y - hh, x + hw, y + hh);
                 c.drawRoundRect(tmpRect, 12 * dp, 12 * dp, pStroke);
             } else {
                 c.drawCircle(x, y, r, pStroke);
+            }
+            if (editResizeMode && selectedNodo == n) {
+                String pct = Math.round(n.nodeScale * 100) + "%";
+                float bw = 46 * dp, bh = 20 * dp;
+                RectF badge = new RectF(x - bw * 0.5f, y - bh * 0.5f, x + bw * 0.5f, y + bh * 0.5f);
+                desenharPillMetalico(c, badge, pct, 0xE67D191E, 0xFFFF5252, 0xFFFFFFFF);
             }
         }
 
@@ -553,8 +598,8 @@ final class ControlesView extends View {
             case BTN:
             case GEAR: {
                 float s = n.pressed ? 0.93f : 1.0f;
-                float hw = n.w0 * dp * escala * s;
-                float hh = n.h0 * dp * escala * s;
+                float hw = n.w0 * dp * sNode * s;
+                float hh = n.h0 * dp * sNode * s;
                 if (n.pressed) {
                     desenharGlow(c, x, y, Math.max(hw, hh) * 1.65f, n.glowColor, 0.72f);
                 }
@@ -562,58 +607,50 @@ final class ControlesView extends View {
                 break;
             }
             case DPAD_CLUSTER: {
-                float step = 31f * dp * escala * dpadGap;
-                float aw = 22f * dp * escala; // arrow half-size (major axis)
-                float ah = 27f * dp * escala; // arrow half-size (pointed axis)
+                float step = 31f * dp * sNode * dpadGap;
+                float aw = 22f * dp * sNode;
+                float ah = 27f * dp * sNode;
 
-                // Up (bit 1)
                 boolean pUp = (n.dpadMask & 1) != 0;
-                if (pUp) desenharGlow(c, x, y - step, 38 * dp * escala, GLOW_DPAD, 0.72f);
+                if (pUp) desenharGlow(c, x, y - step, 38 * dp * sNode, GLOW_DPAD, 0.72f);
                 desenharImagem(c, "dpad_up", x, y - step, aw * (pUp ? 0.92f : 1f), ah * (pUp ? 0.92f : 1f), alpha, pUp);
 
-                // Down (bit 4)
                 boolean pDown = (n.dpadMask & 4) != 0;
-                if (pDown) desenharGlow(c, x, y + step, 38 * dp * escala, GLOW_DPAD, 0.72f);
+                if (pDown) desenharGlow(c, x, y + step, 38 * dp * sNode, GLOW_DPAD, 0.72f);
                 desenharImagem(c, "dpad_down", x, y + step, aw * (pDown ? 0.92f : 1f), ah * (pDown ? 0.92f : 1f), alpha, pDown);
 
-                // Left (bit 8)
                 boolean pLeft = (n.dpadMask & 8) != 0;
-                if (pLeft) desenharGlow(c, x - step, y, 38 * dp * escala, GLOW_DPAD, 0.72f);
+                if (pLeft) desenharGlow(c, x - step, y, 38 * dp * sNode, GLOW_DPAD, 0.72f);
                 desenharImagem(c, "dpad_left", x - step, y, ah * (pLeft ? 0.92f : 1f), aw * (pLeft ? 0.92f : 1f), alpha, pLeft);
 
-                // Right (bit 2)
                 boolean pRight = (n.dpadMask & 2) != 0;
-                if (pRight) desenharGlow(c, x + step, y, 38 * dp * escala, GLOW_DPAD, 0.72f);
+                if (pRight) desenharGlow(c, x + step, y, 38 * dp * sNode, GLOW_DPAD, 0.72f);
                 desenharImagem(c, "dpad_right", x + step, y, ah * (pRight ? 0.92f : 1f), aw * (pRight ? 0.92f : 1f), alpha, pRight);
                 break;
             }
             case FACE_CLUSTER: {
-                float step = 38f * dp * escala * faceGap;
-                float r = 27f * dp * escala;
+                float step = 38f * dp * sNode * faceGap;
+                float r = 27f * dp * sNode;
 
-                // Top: Red Sword = TRIANGULO (bit 1)
                 boolean pTri = (n.faceMask & 1) != 0;
                 if (pTri) desenharGlow(c, x, y - step, r * 1.9f, GLOW_RED, 0.80f);
                 desenharImagem(c, "btn_tri", x, y - step, r * (pTri ? 0.92f : 1f), r * (pTri ? 0.92f : 1f), alpha, pTri);
 
-                // Left: Blue Katana = QUADRADO (bit 8)
                 boolean pSq = (n.faceMask & 8) != 0;
                 if (pSq) desenharGlow(c, x - step, y, r * 1.9f, GLOW_BLUE, 0.80f);
                 desenharImagem(c, "btn_sq", x - step, y, r * (pSq ? 0.92f : 1f), r * (pSq ? 0.92f : 1f), alpha, pSq);
 
-                // Right: Gold Shuriken = CIRCULO (bit 2)
                 boolean pCir = (n.faceMask & 2) != 0;
                 if (pCir) desenharGlow(c, x + step, y, r * 1.9f, GLOW_GOLD, 0.80f);
                 desenharImagem(c, "btn_cir", x + step, y, r * (pCir ? 0.92f : 1f), r * (pCir ? 0.92f : 1f), alpha, pCir);
 
-                // Bottom: Green Ninja = CRUZ (bit 4)
                 boolean pCr = (n.faceMask & 4) != 0;
                 if (pCr) desenharGlow(c, x, y + step, r * 1.9f, GLOW_GREEN, 0.80f);
                 desenharImagem(c, "btn_cross", x, y + step, r * (pCr ? 0.92f : 1f), r * (pCr ? 0.92f : 1f), alpha, pCr);
                 break;
             }
             case STICK: {
-                float rBase = n.w0 * dp * escala;
+                float rBase = n.w0 * dp * sNode;
                 float rKnob = rBase * 0.56f;
                 float travel = rBase * 0.52f;
                 float kxPx = x + n.kx * travel;
@@ -672,25 +709,50 @@ final class ControlesView extends View {
     // ---- Edit Banner (Metallic Glass Ninja Theme) ----
 
     private void desenharBannerEdicao(Canvas c) {
-        float bw = Math.min(W * 0.92f, 540 * dp);
+        float bw = Math.min(W * 0.96f, 620 * dp);
         float bh = 48 * dp;
         float bx = (W - bw) * 0.5f;
-        float by = 12 * dp;
+        float by = 10 * dp;
 
         tmpRect.set(bx, by, bx + bw, by + bh);
         desenharPainelMetalico(c, tmpRect, 24 * dp, true);
 
-        pText.setColor(0xFFF4F6FA);
-        pText.setTextSize(13 * dp);
-        pText.setTextAlign(Paint.Align.LEFT);
-        c.drawText("وضع التعديل · اسحب الأزرار", bx + 18 * dp, by + 29 * dp, pText);
-
-        float btnH = 31 * dp;
+        float btnH = 30 * dp;
         float btnY = by + (bh - btnH) * 0.5f;
 
-        bannerDone.set(bx + bw - 76 * dp, btnY, bx + bw - 10 * dp, btnY + btnH);
-        bannerUndo.set(bannerDone.left - 68 * dp, btnY, bannerDone.left - 6 * dp, btnY + btnH);
-        bannerReset.set(bannerUndo.left - 80 * dp, btnY, bannerUndo.left - 6 * dp, btnY + btnH);
+        // Right-side action pills: Save, Undo, Reset
+        bannerDone.set(bx + bw - 68 * dp, btnY, bx + bw - 10 * dp, btnY + btnH);
+        bannerUndo.set(bannerDone.left - 60 * dp, btnY, bannerDone.left - 6 * dp, btnY + btnH);
+        bannerReset.set(bannerUndo.left - 68 * dp, btnY, bannerUndo.left - 6 * dp, btnY + btnH);
+
+        // Left-side mode toggle: Move / Resize (PPSSPP-style)
+        bannerMode.set(bx + 10 * dp, btnY, bx + 112 * dp, btnY + btnH);
+
+        desenharPillMetalico(c, bannerMode,
+                editResizeMode ? "وضع: الحجم" : "وضع: التحريك",
+                editResizeMode ? 0xFF7D191E : 0xFF1E324A,
+                editResizeMode ? 0xFFFF5252 : 0xFF5FA8FF,
+                0xFFFFFFFF);
+
+        if (editResizeMode && selectedNodo != null) {
+            bannerSizeMinus.set(bannerMode.right + 8 * dp, btnY, bannerMode.right + 38 * dp, btnY + btnH);
+            bannerSizePlus.set(bannerSizeMinus.right + 44 * dp, btnY, bannerSizeMinus.right + 74 * dp, btnY + btnH);
+            desenharPillMetalico(c, bannerSizeMinus, "−", 0xFF232833, 0xFFFF4A4A, 0xFFFFFFFF);
+            desenharPillMetalico(c, bannerSizePlus, "+", 0xFF232833, 0xFFFF4A4A, 0xFFFFFFFF);
+            pSub.setColor(0xFFFFFFFF);
+            pSub.setTextSize(12 * dp);
+            pSub.setTextAlign(Paint.Align.CENTER);
+            c.drawText(Math.round(selectedNodo.nodeScale * 100) + "%",
+                    (bannerSizeMinus.right + bannerSizePlus.left) * 0.5f, by + 28 * dp, pSub);
+        } else {
+            bannerSizeMinus.setEmpty();
+            bannerSizePlus.setEmpty();
+            pText.setColor(0xFFEAEFF7);
+            pText.setTextSize(12 * dp);
+            pText.setTextAlign(Paint.Align.LEFT);
+            c.drawText(editResizeMode ? "اضغط زرًا لتغيير حجمه" : "اسحب أي زر أو مجموعة",
+                    bannerMode.right + 12 * dp, by + 28 * dp, pText);
+        }
 
         desenharPillMetalico(c, bannerDone, "حفظ", 0xFF7D191E, 0xFFFF5252, 0xFFFFFFFF);
         desenharPillMetalico(c, bannerUndo, "تراجع", 0xFF1D222B, 0xFF6B778C, undoStack.isEmpty() ? 0x66FFFFFF : 0xFFEAEFF7);
@@ -770,10 +832,18 @@ final class ControlesView extends View {
 
     private void construirMenu() {
         menuItems.clear();
+        if (cheatsSubmenu) {
+            menuItems.add(new MenuItem(M_CH_BACK,    "‹ رجوع إلى الإعدادات", null, false, false));
+            menuItems.add(new MenuItem(M_CH_HP,      "دم لا نهائي (HP)",       (cheatMask & CHEAT_HP) != 0 ? "مفعّل" : "معطّل", false, false));
+            menuItems.add(new MenuItem(M_CH_KI,      "سحر نينبو لا نهائي",    (cheatMask & CHEAT_KI) != 0 ? "مفعّل" : "معطّل", false, false));
+            menuItems.add(new MenuItem(M_CH_ESSENCE, "أموال لا نهائية (Essence)", (cheatMask & CHEAT_ESSENCE) != 0 ? "مفعّل" : "معطّل", false, false));
+            return;
+        }
         menuItems.add(new MenuItem(M_CONTINUE,  "متابعة اللعب", null, false, false));
-        menuItems.add(new MenuItem(M_EDIT,      "تعديل مواضع الأزرار", null, false, false));
+        menuItems.add(new MenuItem(M_EDIT,      "تعديل الأزرار (مكان / حجم)", null, false, false));
+        menuItems.add(new MenuItem(M_CHEATS,    "أكواد الغش (Cheats)", cheatMask != 0 ? "مفعّل" : "PCSE00021", false, false));
         menuItems.add(new MenuItem(M_OPACITY,   "الشفافية", Math.round(opacidade * 100) + "%", true, false));
-        menuItems.add(new MenuItem(M_SCALE,     "حجم الأزرار", Math.round(escala * 100) + "%", true, false));
+        menuItems.add(new MenuItem(M_SCALE,     "الحجم العام", Math.round(escala * 100) + "%", true, false));
         menuItems.add(new MenuItem(M_DPAD_GAP,  "تباعد الأسهم", Math.round(dpadGap * 100) + "%", true, false));
         menuItems.add(new MenuItem(M_FACE_GAP,  "تباعد أزرار القتال", Math.round(faceGap * 100) + "%", true, false));
         menuItems.add(new MenuItem(M_CAM_SENS,  "حساسية الكاميرا", String.format(java.util.Locale.US, "%.1fx", camSens), true, false));
@@ -820,7 +890,7 @@ final class ControlesView extends View {
         pText.setColor(0xFFF6F8FC);
         pText.setTextSize(15.5f * dp);
         pText.setTextAlign(Paint.Align.CENTER);
-        c.drawText("إعدادات التحكم", menuBox.centerX(), titleCenterY + 5 * dp, pText);
+        c.drawText(cheatsSubmenu ? "Cheats · PCSE00021 v1.00" : "إعدادات التحكم", menuBox.centerX(), titleCenterY + 5 * dp, pText);
 
         // Glowing crimson divider under header
         float divY = my + headH - 6 * dp;
@@ -839,7 +909,7 @@ final class ControlesView extends View {
 
             // Subtle row container (metallic pill feel)
             boolean sel = (i == menuSel);
-            if (it.id == M_CONTINUE) {
+            if (it.id == M_CONTINUE || it.id == M_CH_BACK) {
                 desenharPillMetalico(c, it.rect, "", sel ? 0xFF8C1C22 : 0xFF5A161A, 0xFFFF4A4A, 0xFFFFFFFF);
             } else if (sel) {
                 pBtn.setShader(new android.graphics.LinearGradient(
@@ -884,7 +954,12 @@ final class ControlesView extends View {
                 pSub.setTextAlign(Paint.Align.CENTER);
                 c.drawText(it.value, (it.minusRect.right + it.plusRect.left) * 0.5f, it.rect.centerY() + 4.2f * dp, pSub);
             } else if (it.value != null) {
-                pSub.setColor(it.id == M_VIBRATE && vibrar ? 0xFF3EF09A : 0xFFB0BACB);
+                boolean activeOn = (it.id == M_VIBRATE && vibrar)
+                        || (it.id == M_CHEATS && cheatMask != 0)
+                        || (it.id == M_CH_HP && (cheatMask & CHEAT_HP) != 0)
+                        || (it.id == M_CH_KI && (cheatMask & CHEAT_KI) != 0)
+                        || (it.id == M_CH_ESSENCE && (cheatMask & CHEAT_ESSENCE) != 0);
+                pSub.setColor(activeOn ? 0xFF3EF09A : 0xFFB0BACB);
                 pSub.setTextSize(12.2f * dp);
                 pSub.setTextAlign(Paint.Align.RIGHT);
                 c.drawText(it.value, it.rect.right - 14 * dp, it.rect.centerY() + 4.2f * dp, pSub);
@@ -930,6 +1005,30 @@ final class ControlesView extends View {
             case M_EDIT:
                 menuAberto = false;
                 editando = true;
+                selectedNodo = null;
+                break;
+            case M_CHEATS:
+                cheatsSubmenu = true;
+                menuSel = 0;
+                break;
+            case M_CH_BACK:
+                cheatsSubmenu = false;
+                menuSel = 0;
+                break;
+            case M_CH_HP:
+                cheatMask ^= CHEAT_HP;
+                salvarPrefs();
+                notificarCheats();
+                break;
+            case M_CH_KI:
+                cheatMask ^= CHEAT_KI;
+                salvarPrefs();
+                notificarCheats();
+                break;
+            case M_CH_ESSENCE:
+                cheatMask ^= CHEAT_ESSENCE;
+                salvarPrefs();
+                notificarCheats();
                 break;
             case M_VIBRATE:
                 vibrar = !vibrar;
@@ -960,6 +1059,16 @@ final class ControlesView extends View {
         invalidate();
     }
 
+    private void notificarCheats() {
+        try {
+            java.lang.reflect.Method m = GameActivity.class.getDeclaredMethod("aplicarCheats", int.class);
+            m.setAccessible(true);
+            m.invoke(null, cheatMask);
+        } catch (Throwable ignored) {
+            // Will activate once GameActivity.aplicarCheats(int) + vitart C++ hook are added
+        }
+    }
+
     // ---- Touch Handling ----
 
     @Override
@@ -974,6 +1083,7 @@ final class ControlesView extends View {
                 float tx = e.getX(idx), ty = e.getY(idx);
                 if (!menuBox.contains(tx, ty)) {
                     menuAberto = false;
+                    cheatsSubmenu = false;
                     invalidate();
                     return true;
                 }
@@ -1085,6 +1195,7 @@ final class ControlesView extends View {
                         if (d.nodo.tipo == Tipo.GEAR) {
                             d.nodo.pressed = false;
                             menuAberto = true;
+                            cheatsSubmenu = false;
                             menuSel = 0;
                         } else {
                             soltarNodo(d.nodo);
@@ -1105,6 +1216,28 @@ final class ControlesView extends View {
         float tx = e.getX(idx), ty = e.getY(idx);
         switch (action) {
             case MotionEvent.ACTION_DOWN:
+                if (bannerMode.contains(tx, ty)) {
+                    editResizeMode = !editResizeMode;
+                    tocarVibracao(12);
+                    invalidate();
+                    return true;
+                }
+                if (editResizeMode && selectedNodo != null) {
+                    if (hitRect(bannerSizeMinus, tx, ty, 6 * dp)) {
+                        undoStack.push(serializarPosicoes());
+                        selectedNodo.nodeScale = clamp(selectedNodo.nodeScale - 0.05f, 0.55f, 1.85f);
+                        salvarPrefs();
+                        invalidate();
+                        return true;
+                    }
+                    if (hitRect(bannerSizePlus, tx, ty, 6 * dp)) {
+                        undoStack.push(serializarPosicoes());
+                        selectedNodo.nodeScale = clamp(selectedNodo.nodeScale + 0.05f, 0.55f, 1.85f);
+                        salvarPrefs();
+                        invalidate();
+                        return true;
+                    }
+                }
                 if (bannerDone.contains(tx, ty)) {
                     editando = false;
                     editNodo = null;
@@ -1127,15 +1260,26 @@ final class ControlesView extends View {
                 editNodo = findNodoAt(tx, ty);
                 if (editNodo != null) {
                     undoStack.push(serializarPosicoes());
+                    selectedNodo = editNodo;
                     editPointerId = pid;
-                    editOffX = tx - cx(editNodo);
-                    editOffY = ty - cy(editNodo);
+                    if (editResizeMode) {
+                        resizeStartX = tx;
+                        resizeStartScale = editNodo.nodeScale;
+                    } else {
+                        editOffX = tx - cx(editNodo);
+                        editOffY = ty - cy(editNodo);
+                    }
                     invalidate();
                 }
                 return true;
             case MotionEvent.ACTION_MOVE:
                 if (editNodo != null && pid == editPointerId) {
-                    setCenter(editNodo, tx - editOffX, ty - editOffY);
+                    if (editResizeMode) {
+                        float delta = (tx - resizeStartX) / (130f * dp);
+                        editNodo.nodeScale = clamp(resizeStartScale + delta, 0.55f, 1.85f);
+                    } else {
+                        setCenter(editNodo, tx - editOffX, ty - editOffY);
+                    }
                     invalidate();
                 }
                 return true;
@@ -1161,17 +1305,18 @@ final class ControlesView extends View {
         for (int i = nodos.size() - 1; i >= 0; i--) {
             Nodo n = nodos.get(i);
             float nx = cx(n), ny = cy(n);
+            float sNode = sc(n);
             if (n.tipo == Tipo.BTN || n.tipo == Tipo.GEAR) {
-                float hw = n.w0 * dp * escala * 1.25f;
-                float hh = n.h0 * dp * escala * 1.32f;
+                float hw = n.w0 * dp * sNode * 1.25f;
+                float hh = n.h0 * dp * sNode * 1.32f;
                 if (x >= nx - hw && x <= nx + hw && y >= ny - hh && y <= ny + hh) {
                     return n;
                 }
             } else {
                 float r;
-                if (n.tipo == Tipo.DPAD_CLUSTER) r = (31f * dpadGap + 34f) * dp * escala;
-                else if (n.tipo == Tipo.FACE_CLUSTER) r = (38f * faceGap + 34f) * dp * escala;
-                else r = n.w0 * dp * escala * 1.22f;
+                if (n.tipo == Tipo.DPAD_CLUSTER) r = (31f * dpadGap + 34f) * dp * sNode;
+                else if (n.tipo == Tipo.FACE_CLUSTER) r = (38f * faceGap + 34f) * dp * sNode;
+                else r = n.w0 * dp * sNode * 1.22f;
                 float dx = x - nx, dy = y - ny;
                 if (dx * dx + dy * dy <= r * r) {
                     return n;
@@ -1194,7 +1339,7 @@ final class ControlesView extends View {
                 int old = n.dpadMask;
                 float dx = tx - nx, dy = ty - ny;
                 float dist = (float) Math.hypot(dx, dy);
-                float dead = 12f * dp * escala;
+                float dead = 12f * dp * sc(n);
                 int mask = 0;
                 if (dist > dead) {
                     // 8-way Vita-style smooth roll (supports diagonals!)
@@ -1211,8 +1356,8 @@ final class ControlesView extends View {
             }
             case FACE_CLUSTER: {
                 int old = n.faceMask;
-                float step = 38f * dp * escala * faceGap;
-                float hitR = 34f * dp * escala;
+                float step = 38f * dp * sc(n) * faceGap;
+                float hitR = 34f * dp * sc(n);
                 float hitR2 = hitR * hitR;
                 int mask = 0;
                 if (dist2(tx, ty, nx, ny - step) <= hitR2) mask |= 1; // TRI (Red Sword)
@@ -1225,7 +1370,7 @@ final class ControlesView extends View {
                 break;
             }
             case STICK: {
-                float rBase = n.w0 * dp * escala;
+                float rBase = n.w0 * dp * sc(n);
                 float travel = Math.max(1f, rBase * 0.55f);
                 float dx = tx - nx, dy = ty - ny;
                 float dist = (float) Math.hypot(dx, dy);
