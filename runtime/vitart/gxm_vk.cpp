@@ -824,9 +824,10 @@ VkDeviceSize ring_put_guest(const void *data, VkDeviceSize n, VkDeviceSize align
 
 // Reuso de uniform buffers por conteúdo dentro do mesmo quadro (inspirado no Vita3K):
 // evita re-copiar 8KB-32KB+ idênticos centenas de vezes no anel durante o combate.
-// Seguro porque o anel só é reaproveitado quando g_reuso_gen avança e valida via memcmp.
+// NUNCA lê de g_ring_ptr (memória write-combined/não-cacheada da GPU, 10-50x mais lenta no ARM64):
+// usa hash duplo de 128 bits sobre a RAM normal da CPU (data).
 struct ReusoUB {
-    uint64_t hash;
+    uint64_t h1, h2;
     VkDeviceSize n, at;
     uint32_t gen;
 };
@@ -835,32 +836,56 @@ ReusoUB g_reuso_ub[kReusoUB];
 VkDeviceSize ring_put_ub(const void *data, VkDeviceSize n, VkDeviceSize align) {
     if (!data || n == 0 || n > (512u << 10))
         return ring_put(data, n, align);
-    const uint8_t *b = static_cast<const uint8_t *>(data);
-    // Hash rápido (FNV-1a amostrado + bordas + tamanho)
-    uint64_t h = 1469598103934665603ull ^ n;
-    const VkDeviceSize step = (n > 256) ? (n / 32) : 1;
-    for (VkDeviceSize i = 0; i < n; i += step)
-        h = (h ^ b[i]) * 1099511628211ull;
-    h = (h ^ b[n - 1]) * 1099511628211ull;
-    const uint32_t base = (uint32_t)((h ^ (h >> 32)) & (kReusoUB - 1));
-    for (uint32_t i = 0; i < 4; i++) {
-        const ReusoUB &e = g_reuso_ub[(base + i) & (kReusoUB - 1)];
-        if (e.gen == g_reuso_gen && e.hash == h && e.n == n && (e.at & (align - 1)) == 0) {
-            if (std::memcmp(g_ring_ptr + e.at, data, (size_t)n) == 0) {
+    // Atalho: mesmo ponteiro e tamanho já no cache deste quadro (sem nem calcular hash).
+    {
+        const uint32_t hp = (uint32_t)(((uintptr_t)data >> 4) * 2654435761u) & (kReuso - 1);
+        for (uint32_t i = 0; i < 4; i++) {
+            const Reuso &e = g_reuso[(hp + i) & (kReuso - 1)];
+            if (e.gen == g_reuso_gen && e.ptr == data && e.n == n && (e.at & (align - 1)) == 0) {
                 g_stats.reused_bytes += n;
                 return e.at;
             }
         }
     }
+    const uint8_t *b = static_cast<const uint8_t *>(data);
+    // Hash duplo de 128 bits (blocos de 8 bytes em RAM cacheada da CPU; zero leitura do anel GPU).
+    uint64_t h1 = 0x9e3779b97f4a7c15ull ^ n;
+    uint64_t h2 = 0xcbf29ce484222325ull ^ (n * 0x100000001b3ull);
+    VkDeviceSize i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t w;
+        std::memcpy(&w, b + i, 8);
+        h1 ^= w;
+        h1 *= 0xbf58476d1ce4e5b9ull;
+        h1 ^= h1 >> 31;
+        h2 = (h2 ^ w) * 0x100000001b3ull;
+        h2 ^= (h2 >> 29);
+    }
+    if (i < n) {
+        uint64_t tail = 0;
+        std::memcpy(&tail, b + i, (size_t)(n - i));
+        h1 = (h1 ^ tail) * 0x94d049bb133111ebull;
+        h2 = (h2 ^ tail) * 0x100000001b3ull;
+    }
+    h1 ^= h1 >> 32;
+    h2 ^= h2 >> 30;
+    const uint32_t base = (uint32_t)((h1 ^ h2) & (kReusoUB - 1));
+    for (uint32_t k = 0; k < 4; k++) {
+        const ReusoUB &e = g_reuso_ub[(base + k) & (kReusoUB - 1)];
+        if (e.gen == g_reuso_gen && e.h1 == h1 && e.h2 == h2 && e.n == n && (e.at & (align - 1)) == 0) {
+            g_stats.reused_bytes += n;
+            return e.at;
+        }
+    }
     const VkDeviceSize at = ring_put(data, n, align);
     uint32_t slot = base;
-    for (uint32_t i = 0; i < 4; i++) {
-        if (g_reuso_ub[(base + i) & (kReusoUB - 1)].gen != g_reuso_gen) {
-            slot = (base + i) & (kReusoUB - 1);
+    for (uint32_t k = 0; k < 4; k++) {
+        if (g_reuso_ub[(base + k) & (kReusoUB - 1)].gen != g_reuso_gen) {
+            slot = (base + k) & (kReusoUB - 1);
             break;
         }
     }
-    g_reuso_ub[slot] = {h, n, at, g_reuso_gen};
+    g_reuso_ub[slot] = {h1, h2, n, at, g_reuso_gen};
     return at;
 }
 
