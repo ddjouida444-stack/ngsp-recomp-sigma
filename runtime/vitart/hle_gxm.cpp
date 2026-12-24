@@ -291,12 +291,14 @@ static void dump_draw(Context &c, uint32_t prim, uint32_t itype, uint32_t idata,
 static uint32_t gxp_param(uint32_t prog, uint32_t i);
 static bool uses_buffer0(uint32_t prog) {
     if (!prog) return false;
+    static thread_local std::unordered_map<uint32_t, bool> cache;
+    if (auto it = cache.find(prog); it != cache.end()) return it->second;
     const uint32_t n = rd32(prog + 0x24);
     for (uint32_t i = 0; i < n; i++) {
         const uint8_t *q = ptr<uint8_t>(gxp_param(prog, i));
-        if ((q[4] & 15) == 1 && (q[5] >> 4) == 0) return true;
+        if ((q[4] & 15) == 1 && (q[5] >> 4) == 0) return cache[prog] = true;
     }
-    return false;
+    return cache[prog] = false;
 }
 static int g_vk = -1; // -1 = ainda não decidido
 static std::string g_spv_dir;
@@ -1940,6 +1942,7 @@ static void vk_draw_impl(Context &c, uint32_t prim, uint32_t itype, uint32_t ida
     };
     auto pack_ub = [&](uint32_t def_addr, uint32_t def_sz, const uint32_t *ubs, std::vector<uint8_t> &out, bool need0, uint32_t cap) -> bool {
         need0 = need0 && ubs[0] && ubs[0] != def_addr;
+        uint32_t cheio = 0; // até onde out já foi escrito neste desenho
         auto copy_safe = [&](uint32_t addr, uint8_t *dst, uint32_t sz, const char *tag) {
             uint32_t rs = 0, rsz = 0;
             if (!addr || !region_of(addr, &rs, &rsz, nullptr) || addr < rs) {
@@ -1948,7 +1951,10 @@ static void vk_draw_impl(Context &c, uint32_t prim, uint32_t itype, uint32_t ida
                 return;
             }
             const uint32_t av = (uint32_t)std::min<uint64_t>(sz, (uint64_t)rs + rsz - addr);
+            const uint32_t off = (uint32_t)(dst - out.data());
+            if (off > cheio) std::memset(out.data() + cheio, 0, off - cheio); // só o buraco antes desta faixa
             std::memcpy(dst, ptr<uint8_t>(addr), av);
+            cheio = std::max(cheio, off + av);
         };
         uint32_t max_i = 0;
         for (uint32_t i = 1; i < 16; i++) {
@@ -1963,7 +1969,7 @@ static void vk_draw_impl(Context &c, uint32_t prim, uint32_t itype, uint32_t ida
                                   (uint64_t)ubs[max_i] + 32768u <= (uint64_t)rs + rsz) ? 32768u : 8192u;
         uint32_t full_sz = base0 + (max_i ? (max_i - 1) * 8192u + tail_sz : 0);
         uint32_t out_sz = (cap && cap < full_sz) ? cap : full_sz;
-        out.assign(out_sz, 0);
+        out.resize(out_sz); // sem zerar tudo: os buracos são zerados abaixo
         if (!need0 && def_addr && def_sz) copy_safe(def_addr, out.data(), std::min<uint32_t>(def_sz, out_sz), "def");
         else if (ubs[0]) copy_safe(ubs[0], out.data(), std::min<uint32_t>(8192u, out_sz), "u0");
         for (uint32_t i = 1; i <= max_i; i++) {
@@ -1973,62 +1979,9 @@ static void vk_draw_impl(Context &c, uint32_t prim, uint32_t itype, uint32_t ida
             if (off >= out_sz) break;
             copy_safe(ubs[i], out.data() + off, std::min<uint32_t>(sz, out_sz - off), "ui");
         }
+        if (cheio < out_sz) std::memset(out.data() + cheio, 0, out_sz - cheio);
         return true;
     };
-    {
-        static std::set<uint64_t> seen_vub;
-        uint64_t key = (uint64_t)vp->program ^ ((uint64_t)vsize << 32) ^ ((uint64_t)(c.vub[2] != 0) << 61) ^ ((uint64_t)(c.vub[3] != 0) << 62);
-        if (seen_vub.size() < 25 && (c.vub[1] || c.vub[2] || c.vub[3]) && seen_vub.insert(key).second) {
-            logf("ngsp vub: vp=%08x vsize=%u v0=%08x v1=%08x v2=%08x v3=%08x v4=%08x v5=%08x",
-                 vp->program, vsize, c.vub[0], c.vub[1], c.vub[2], c.vub[3], c.vub[4], c.vub[5]);
-        }
-    }
-    {
-        static std::set<uint32_t> seen_skin;
-        if (seen_skin.size() < 25 && !seen_skin.count(vp->program)) {
-            bool is_skin = false;
-            std::string pnames;
-            for (uint32_t i = 0; i < nparams && i < 16; i++) {
-                const uint32_t pp = gxp_param(vp->program, i);
-                if ((*ptr<uint8_t>(pp + 4) & 15) != 0) continue;
-                const char *nm = gstr(pp + rd32(pp));
-                pnames += std::string(pnames.empty() ? "" : ",") + nm;
-                if (std::strstr(nm, "Blend") || std::strstr(nm, "Weight") || std::strstr(nm, "Bone") || std::strstr(nm, "Index"))
-                    is_skin = true;
-            }
-            if (is_skin) {
-                seen_skin.insert(vp->program);
-                std::string as;
-                for (uint32_t a = 0; a < vp->attr_count && a < 8; a++) {
-                    const uint8_t *ad = &vp->attributes[8 * a];
-                    const uint32_t st = ad[0] | (ad[1] << 8), off = ad[2] | (ad[3] << 8), fmt = ad[4], comps = ad[5], reg = ad[6] | (ad[7] << 8);
-                    const uint32_t stride = st < vp->stream_count ? *reinterpret_cast<const uint16_t *>(&vp->streams[4 * st]) : 0;
-                    char b[64];
-                    std::snprintf(b, sizeof b, " [s%u+%u f%uc%u r%u st%u]", st, off, fmt, comps, reg, stride);
-                    as += b;
-                }
-                logf("ngsp skin: vp=%08x spv=%s vsize=%u raw=%zu v0=%08x v1=%08x v2=%08x v3=%08x in=%s attrs=%s",
-                     vp->program, spv_name(vp->program).c_str(), vsize, d.raw_attrs.size(),
-                     c.vub[0], c.vub[1], c.vub[2], c.vub[3], pnames.c_str(), as.c_str());
-            }
-        }
-    }
-        if (vp->program == 0x81b56c84u || vp->program == 0x81b5def0u) {
-        static std::set<uint32_t> seen_pair;
-        if (seen_pair.insert(vp->program).second) {
-            std::string ins;
-            uint32_t np = rd32(vp->program + 0x24);
-            for (uint32_t i = 0; i < np; i++) {
-                uint32_t pp = gxp_param(vp->program, i);
-                if ((*ptr<uint8_t>(pp + 4) & 15) == 0) {
-                    if (!ins.empty()) ins += ",";
-                    ins += gstr(pp + rd32(pp));
-                }
-            }
-            logf("ngsp target: vp=%08x spv=%s vsize=%u raw=%d in=%s",
-                 vp->program, spv_name(vp->program).c_str(), vsize, (int)d.raw_attrs.size(), ins.c_str());
-        }
-    }
     if (pack_ub(c.vuniform, vsize, c.vub, vmem_buf, uses_buffer0(vp->program), spv_max_mem_bytes(vs.get(), vp->program))) d.vert_mem = vmem_buf.data(), d.vert_mem_size = (uint32_t)vmem_buf.size();
     if (pack_ub(c.funiform, fsize, c.fub, fmem_buf, uses_buffer0(fp->program), spv_max_mem_bytes(fs.get(), fp->program))) d.frag_mem = fmem_buf.data(), d.frag_mem_size = (uint32_t)fmem_buf.size();
     d.vs = vs->data(), d.vs_size = (uint32_t)vs->size() * 4;
@@ -2354,22 +2307,6 @@ static void vk_draw_impl(Context &c, uint32_t prim, uint32_t itype, uint32_t ida
             }
         }
     }
-    {
-        const uint32_t cf = g_present_frame.load();
-        if (cf >= 2000 && d.target_addr == 0xa0978000u && fp && vp) {
-            static std::set<uint64_t> seen_gnd;
-            static std::mutex gm;
-            const uint64_t key = ((uint64_t)vp->program << 32) | fp->program;
-            const std::lock_guard<std::mutex> l(gm);
-            if (seen_gnd.size() < 40 && seen_gnd.insert(key).second) {
-                const uint32_t rt0 = d.textures.empty() ? 0u : d.textures[0].target_addr;
-                logf("ngsp gnd#%02zu f=%u vp=0x%08x(%s) fp=0x%08x(%s) tex=%zu rt0=0x%08x hb=%d blend=%08x cull=%u sten=%d",
-                     seen_gnd.size(), cf, vp->program, spv_name(vp->program).c_str(),
-                     fp->program, spv_name(fp->program).c_str(),
-                     d.textures.size(), rt0, (int)d.has_blend, d.blend, d.cull, (int)d.stencil);
-            }
-        }
-    }
     const uint64_t tg = now_ns();
     g_t_pinc += t_p1 - t_p0, g_t_uw += tg - t_p1;
     g_t_tex += tg - t_tex0;
@@ -2555,44 +2492,6 @@ static void vk_draw_impl(Context &c, uint32_t prim, uint32_t itype, uint32_t ida
             logf("ngsp draw#%d: tgt=0x%08x vp=0x%08x fp=0x%08x hb=%d blend=%08x raw=%zu v0=(%.2f,%.2f,%.2f,%.2f) v1=(%.2f,%.2f,%.2f,%.2f) v2=(%.2f,%.2f,%.2f,%.2f)",
                  ng_dbg, d.target_addr, vp->program, fp->program, (int)d.has_blend, d.blend, d.raw_attrs.size(),
                  v0[0], v0[1], v0[2], v0[3], v1[0], v1[1], v1[2], v1[3], v2[0], v2[1], v2[2], v2[3]);
-        }
-    }
-    if (vp->program == 0x81c34648u && fp->program == 0x81c344bcu) {
-        static int dl = 0;
-        static uint32_t lastf = 0;
-        const uint32_t fn = g_present_frame.load();
-        if (dl < 6 && fn - lastf >= 20) {
-            lastf = fn; dl++;
-            const float *uf = (d.vert_uniforms && d.vert_uniforms_size >= 32) ? reinterpret_cast<const float *>(d.vert_uniforms) : nullptr;
-            const uint32_t *uu = (d.vert_uniforms && d.vert_uniforms_size >= 32) ? reinterpret_cast<const uint32_t *>(d.vert_uniforms) : nullptr;
-            const gvk::Texture *t0 = d.textures.size() > 0 ? &d.textures[0] : nullptr;
-            const gvk::Texture *t1 = d.textures.size() > 1 ? &d.textures[1] : nullptr;
-            logf("ngsp dof_uni f=%u tgt=%08x(%ux%u) vsz=%u u=[%.5g,%.5g,%.5g,%.5g | %08x,%08x,%08x,%08x] vz=(%.4f,%.4f) t0=%08x(d=%d %ux%u f=%u/%u/%u) t1=%08x(%ux%u) b=%08x",
-                 fn, d.target_addr, d.target_w, d.target_h, d.vert_uniforms_size,
-                 uf?uf[0]:0, uf?uf[1]:0, uf?uf[2]:0, uf?uf[3]:0,
-                 uu?uu[4]:0, uu?uu[5]:0, uu?uu[6]:0, uu?uu[7]:0,
-                 d.vps[4], d.vps[5],
-                 t0?t0->target_addr:0, t0?(int)t0->depth:0, t0?t0->width:0, t0?t0->height:0, t0?t0->min:0, t0?t0->mag:0, t0?t0->mip_filter:0,
-                 t1?t1->target_addr:0, t1?t1->width:0, t1?t1->height:0, d.blend);
-        }
-    }
-    if (d.target_addr == 0xa0978000u && d.index_count >= 12 && !d.textures.empty()) {
-        const uint32_t fn = g_present_frame.load();
-        if (fn >= 1500) {
-            static std::set<uint64_t> seen_gnd;
-            uint32_t rt0 = 0, rt_mask = 0;
-            for (size_t i = 0; i < d.textures.size() && i < 8; i++) {
-                if (d.textures[i].target_addr) {
-                    rt_mask |= (1u << i);
-                    if (!rt0) rt0 = d.textures[i].target_addr;
-                }
-            }
-            const uint64_t key = ((uint64_t)vp->program << 32) ^ (uint64_t)fp->program ^ ((uint64_t)rt_mask << 16) ^ (uint64_t)d.blend;
-            if (seen_gnd.size() < 60 && seen_gnd.insert(key).second) {
-                logf("ngsp gnd#%zu f=%u vp=%08x fp=%08x ic=%u tex=%zu rtm=%02x rt0=%08x hb=%d b=%08x df=%u dw=%d",
-                     seen_gnd.size(), fn, vp->program, fp->program, d.index_count,
-                     d.textures.size(), rt_mask, rt0, (int)d.has_blend, d.blend, d.depth_func, (int)d.depth_write);
-            }
         }
     }
     static const char *skip_fp = getenv("VITART_SKIP_FP");

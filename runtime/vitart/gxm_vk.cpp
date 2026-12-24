@@ -840,22 +840,26 @@ VkDeviceSize ring_put_ub(const void *data, VkDeviceSize n, VkDeviceSize align) {
     // Hash duplo de 128 bits (blocos de 8 bytes em RAM cacheada da CPU; zero leitura do anel GPU).
     uint64_t h1 = 0x9e3779b97f4a7c15ull ^ n;
     uint64_t h2 = 0xcbf29ce484222325ull ^ (n * 0x100000001b3ull);
+    // Quatro faixas independentes (32 bytes por volta): as multiplicações rodam em paralelo na CPU, em vez de cada
+    // uma esperar a anterior. Este hash passa por dezenas de MB por quadro.
+    uint64_t l0 = h1, l1 = h2, l2 = h1 ^ 0x94d049bb133111ebull, l3 = h2 ^ 0xff51afd7ed558ccdull;
+    auto mix = [](uint64_t l, uint64_t w) {
+        l = (l ^ w) * 0xbf58476d1ce4e5b9ull;
+        return (l << 29) | (l >> 35);
+    };
     VkDeviceSize i = 0;
-    for (; i + 8 <= n; i += 8) {
-        uint64_t w;
-        std::memcpy(&w, b + i, 8);
-        h1 ^= w;
-        h1 *= 0xbf58476d1ce4e5b9ull;
-        h1 ^= h1 >> 31;
-        h2 = (h2 ^ w) * 0x100000001b3ull;
-        h2 ^= (h2 >> 29);
+    for (; i + 32 <= n; i += 32) {
+        uint64_t w[4];
+        std::memcpy(w, b + i, 32);
+        l0 = mix(l0, w[0]), l1 = mix(l1, w[1]), l2 = mix(l2, w[2]), l3 = mix(l3, w[3]);
     }
     if (i < n) {
-        uint64_t tail = 0;
-        std::memcpy(&tail, b + i, (size_t)(n - i));
-        h1 = (h1 ^ tail) * 0x94d049bb133111ebull;
-        h2 = (h2 ^ tail) * 0x100000001b3ull;
+        uint64_t w[4] = {};
+        std::memcpy(w, b + i, (size_t)(n - i));
+        l0 = mix(l0, w[0]), l1 = mix(l1, w[1]), l2 = mix(l2, w[2]), l3 = mix(l3, w[3]);
     }
+    h1 = mix(mix(l0, l1), l2 ^ (l3 << 1));
+    h2 = mix(mix(l3, l2), l1 ^ (l0 << 1));
     h1 ^= h1 >> 32;
     h2 ^= h2 >> 30;
     const uint32_t base = (uint32_t)((h1 ^ h2) & (kReusoUB - 1));
