@@ -836,17 +836,6 @@ ReusoUB g_reuso_ub[kReusoUB];
 VkDeviceSize ring_put_ub(const void *data, VkDeviceSize n, VkDeviceSize align) {
     if (!data || n == 0 || n > (512u << 10))
         return ring_put(data, n, align);
-    // Atalho: mesmo ponteiro e tamanho já no cache deste quadro (sem nem calcular hash).
-    {
-        const uint32_t hp = (uint32_t)(((uintptr_t)data >> 4) * 2654435761u) & (kReuso - 1);
-        for (uint32_t i = 0; i < 4; i++) {
-            const Reuso &e = g_reuso[(hp + i) & (kReuso - 1)];
-            if (e.gen == g_reuso_gen && e.ptr == data && e.n == n && (e.at & (align - 1)) == 0) {
-                g_stats.reused_bytes += n;
-                return e.at;
-            }
-        }
-    }
     const uint8_t *b = static_cast<const uint8_t *>(data);
     // Hash duplo de 128 bits (blocos de 8 bytes em RAM cacheada da CPU; zero leitura do anel GPU).
     uint64_t h1 = 0x9e3779b97f4a7c15ull ^ n;
