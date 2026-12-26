@@ -347,8 +347,41 @@ bool game_wad_has_body(uint16_t, const std::string &) { return false; }
 void pedir_graficos(int escala, int) {
   if (escala >= 1 && escala <= 4) gvk::set_render_scale((uint32_t)escala);
 }
+static inline uint16_t ngsp_rd16(uint32_t a) {
+  uint16_t v = 0;
+  std::memcpy(&v, mem_base() + a, sizeof(v));
+  return v;
+}
+
+static void ngsp_charge_watch() {
+  static constexpr uint32_t kBase = 0x81E34E9Cu;
+  static constexpr uint32_t kCount = 6u; // 0x81E34E9C .. 0x81E34EA7
+  static bool has_prev = false;
+  static uint16_t prev[kCount] = {};
+
+  if (!mem_base()) return;
+  uint32_t rs = 0, sz = 0;
+  std::string what;
+  if (!region_of(kBase, &rs, &sz, &what)) return;
+  if ((uint64_t)(kBase - rs) + kCount * 2u > sz) return;
+
+  uint16_t cur[kCount];
+  bool changed = !has_prev;
+  for (uint32_t i = 0; i < kCount; i++) {
+    cur[i] = ngsp_rd16(kBase + i * 2u);
+    if (cur[i] != prev[i]) changed = true;
+  }
+  if (!changed) return;
+
+  std::memcpy(prev, cur, sizeof(prev));
+  has_prev = true;
+  logf("[CHARGE] frame=%u oxy@E9C=%u chg@E9E=%u u0@EA0=%u cond@EA2=%u u1@EA4=%u u2@EA6=%u",
+       present_count(), cur[0], cur[1], cur[2], cur[3], cur[4], cur[5]);
+}
+
 void game_options_tick() {
   ngsp_apply_lang();
+  ngsp_charge_watch();
 }
 void enemy_hp_draw(uint32_t) {}
 bool game_in_gameplay() { return false; }
